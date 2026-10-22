@@ -9,6 +9,8 @@ class ControlData extends Equatable {
   final dynamic defaultValue;
   final int? lastModified; // Unix timestamp in milliseconds
   final bool system; // True for system flags like config_update
+  final List<String>? options; // For dropdown controls
+  final String? unit;
 
   const ControlData({
     required this.key,
@@ -18,6 +20,8 @@ class ControlData extends Equatable {
     dynamic defaultValue,
     this.lastModified,
     this.system = false,
+    this.options,
+    this.unit,
   })  : label = label ?? key,
         defaultValue = defaultValue ?? value;
 
@@ -59,6 +63,10 @@ class ControlData extends Equatable {
       defaultValue: json['defaultValue'] ?? json['value'],
       lastModified: lastModified,
       system: json['system'] as bool? ?? false,
+      options: json['options'] is List
+          ? (json['options'] as List).map((e) => e.toString()).toList()
+          : null,
+      unit: json['unit'] as String?,
     );
   }
 
@@ -79,17 +87,14 @@ class ControlData extends Equatable {
     if (timestamp > maxValidTimestamp) {
       final converted = timestamp ~/ 1000; // Divide by 1000 (microseconds to milliseconds)
       if (converted >= minValidTimestamp && converted <= maxValidTimestamp) {
-        print('[ControlData] Converted microsecond timestamp $timestamp to milliseconds: $converted');
         return converted;
       }
       // Still invalid after conversion - reject it
-      print('[ControlData] Invalid timestamp $timestamp (out of range), using null');
       return null;
     }
 
     // If timestamp is negative and out of range
     if (timestamp < minValidTimestamp) {
-      print('[ControlData] Invalid timestamp $timestamp (too small), using null');
       return null;
     }
 
@@ -107,6 +112,8 @@ class ControlData extends Equatable {
       'defaultValue': defaultValue,
       if (lastModified != null) 'lastModified': lastModified,
       if (system) 'system': system,
+      if (options != null) 'options': options,
+      if (unit != null) 'unit': unit,
     };
   }
 
@@ -119,6 +126,8 @@ class ControlData extends Equatable {
     dynamic defaultValue,
     int? lastModified,
     bool? system,
+    List<String>? options,
+    String? unit,
   }) {
     return ControlData(
       key: key ?? this.key,
@@ -128,6 +137,8 @@ class ControlData extends Equatable {
       defaultValue: defaultValue ?? this.defaultValue,
       lastModified: lastModified ?? this.lastModified,
       system: system ?? this.system,
+      options: options ?? this.options,
+      unit: unit ?? this.unit,
     );
   }
 
@@ -141,7 +152,7 @@ class ControlData extends Equatable {
   }
 
   /// Get value as boolean (with fallback)
-  bool get boolValue => value is bool ? value as bool : false;
+  bool get boolValue => value is bool ? value as bool : (value is num ? value != 0 : false);
 
   /// Get value as number (with fallback)
   double get numberValue {
@@ -153,7 +164,7 @@ class ControlData extends Equatable {
   String get stringValue => value?.toString() ?? '';
 
   @override
-  List<Object?> get props => [key, label, type, value, defaultValue, lastModified, system];
+  List<Object?> get props => [key, label, type, value, defaultValue, lastModified, system, options, unit];
 
   @override
   String toString() =>

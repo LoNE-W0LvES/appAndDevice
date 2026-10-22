@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The IoT Hub server is HTTPS only: plain HTTP to it is blocked.
+  Devices on the local network only speak plain HTTP (setup hotspot
+  192.168.4.1, LAN IPs found by mDNS), and Android cannot whitelist IP
+  ranges, so plain HTTP stays allowed for other hosts. Local requests
+  carry only the per-device local token, never the server login.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">iot-hub.mooo.com</domain>
+    </domain-config>
+</network-security-config>

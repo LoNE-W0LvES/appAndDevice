@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/auth_provider.dart';
 import '../providers/device_provider.dart';
+import '../providers/mdns_provider.dart';
 import '../services/offline_mode_service.dart';
 import '../widgets/loading_widget.dart';
 import '../widgets/error_widget.dart';
@@ -10,7 +11,6 @@ import '../widgets/device_sidebar.dart';
 import 'water_tank_control_screen.dart';
 import 'add_device_screen.dart';
 import 'login_screen.dart';
-import '../config/app_config.dart';
 
 /// Device list screen with filtering and pull-to-refresh
 class DeviceListScreen extends StatefulWidget {
@@ -30,8 +30,17 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
     // Fetch devices when screen loads
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkOfflineMode();
-      context.read<DeviceProvider>().fetchDevices();
+      _loadDevices();
     });
+  }
+
+  /// Load devices, then look for them on the local network
+  Future<void> _loadDevices() async {
+    final deviceProvider = context.read<DeviceProvider>();
+    final mdns = context.read<MdnsProvider>();
+    await deviceProvider.fetchDevices();
+    mdns.registerDevices({for (final d in deviceProvider.allDevices) d.deviceId: d.localIp});
+    mdns.discoverDevices();
   }
 
   Future<void> _checkOfflineMode() async {
@@ -149,6 +158,7 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
         }
       } else {
         // Normal logout
+        context.read<DeviceProvider>().clear();
         await context.read<AuthProvider>().signOut();
       }
     }
@@ -180,10 +190,10 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
           ),
         ),
         actions: [
-          // Only show filter button if no project is hardcoded in config
-          if (AppConfig.projectId == null)
-            Consumer<DeviceProvider>(
+          // Project filter (only useful with devices from several projects)
+          Consumer<DeviceProvider>(
               builder: (context, deviceProvider, child) {
+                if (deviceProvider.projects.length < 2) return const SizedBox.shrink();
                 return IconButton(
                   icon: Badge(
                     isLabelVisible: deviceProvider.selectedProjectId != null,
@@ -303,7 +313,7 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
                             MaterialPageRoute(
                               builder: (context) => const WaterTankControlScreen(),
                             ),
-                          );
+                          ).then((_) => deviceProvider.clearSelectedDevice());
                         },
                       );
                     },

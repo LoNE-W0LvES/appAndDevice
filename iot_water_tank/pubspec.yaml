@@ -1,5 +1,5 @@
 name: iot_water_tank
-description: A Flutter IoT device management application with real-time control and monitoring
+description: IoT Hub mobile app to monitor and control devices
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -18,7 +18,7 @@ dependencies:
   cookie_jar: ^4.0.8
   dio_cookie_manager: ^3.1.1
   connectivity_plus: ^5.0.2
-  mqtt_client: ^10.0.0
+  path_provider: ^2.1.5
 
   # Local Storage
   shared_preferences: ^2.2.2
@@ -26,6 +26,7 @@ dependencies:
 
   # UI Components
   flutter_svg: ^2.0.9
+  mobile_scanner: ^7.0.0 # QR scan for no-account device access
 
   # Utilities
   intl: ^0.19.0

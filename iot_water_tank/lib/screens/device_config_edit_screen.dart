@@ -3,12 +3,11 @@ import 'package:provider/provider.dart';
 import '../models/device.dart';
 import '../models/device_config_parameter.dart';
 import '../providers/device_provider.dart';
-import '../providers/mqtt_provider.dart';
 import '../services/device_service.dart';
 import '../services/offline_device_service.dart';
-import '../services/offline_mode_service.dart';
 import '../utils/api_exception.dart';
 import '../config/app_config.dart';
+import '../widgets/dynamic_fields.dart';
 
 /// Screen for editing device configuration parameters
 class DeviceConfigEditScreen extends StatefulWidget {
@@ -27,7 +26,6 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
   final _formKey = GlobalKey<FormState>();
   final _deviceService = DeviceService();
   final _offlineDeviceService = OfflineDeviceService();
-  final _offlineModeService = OfflineModeService();
 
   // Track original and modified config
   late Map<String, DeviceConfigParameter> _originalConfig;
@@ -44,7 +42,6 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
     super.initState();
     _deviceService.initialize();
     _offlineDeviceService.initialize();
-    _offlineModeService.initialize();
     _originalConfig = Map.from(widget.device.deviceConfig);
     _modifiedConfig = Map.from(widget.device.deviceConfig);
   }
@@ -69,218 +66,51 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
     });
   }
 
-  /// Save configuration changes
+  /// Save configuration changes (changed fields only).
+  /// LOCAL device first when it is on this network, else PATCH the server,
+  /// which pushes the change to the device.
   Future<void> _handleSave() async {
     if (!_formKey.currentState!.validate()) return;
     if (_changedFields.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No changes to save'),
-          duration: Duration(seconds: 2),
-        ),
+        const SnackBar(content: Text('No changes to save'), duration: Duration(seconds: 2)),
       );
       return;
     }
 
-    setState(() {
-      _isSaving = true;
-    });
+    setState(() => _isSaving = true);
 
     try {
-      // Log configuration being saved
-      AppConfig.configLog('=== SAVING DEVICE CONFIGURATION ===');
-      AppConfig.configLog('Device ID: ${widget.device.deviceId}');
-      AppConfig.configLog('Device Name: ${widget.device.name}');
-      AppConfig.configLog('Changed Fields: ${_changedFields.length}');
-      AppConfig.configLog('Total Fields: ${_modifiedConfig.length}');
-      AppConfig.configLog('');
-      for (final key in _changedFields) {
-        final param = _modifiedConfig[key]!;
-        AppConfig.configLog('$key:');
-        AppConfig.configLog('  Type: ${param.type}');
-        AppConfig.configLog('  Old Value: ${_originalConfig[key]?.value}');
-        AppConfig.configLog('  New Value: ${param.value}');
-        AppConfig.configLog('  Timestamp: ${param.lastModified}');
-        if (param.options != null) {
-          AppConfig.configLog('  Options: ${param.options}');
-        }
-        AppConfig.configLog('');
-      }
-      AppConfig.configLog('===================================');
-
-      // Check if MQTT is connected - use MQTT for instant config updates
-      final mqttProvider = context.read<MqttProvider>();
-      if (mqttProvider.isConnected) {
-        AppConfig.configLog('MQTT connected - publishing config update via MQTT');
-
-        // Convert config to simple key-value map for MQTT
-        final configValues = <String, dynamic>{};
-        _modifiedConfig.forEach((key, param) {
-          configValues[key] = param.value;
-        });
-
-        // Publish config via MQTT (instant delivery to device)
-        mqttProvider.updateConfig(configValues);
-
-        if (!mounted) return;
-
-        // Update provider with new config (optimistic update)
-        final updatedDevice = widget.device.copyWith(deviceConfig: _modifiedConfig);
-        context.read<DeviceProvider>().setSelectedDevice(updatedDevice);
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Configuration sent via MQTT. ${_changedFields.length} parameter(s) updated.',
-            ),
-            backgroundColor: Colors.green,
-            duration: const Duration(seconds: 2),
-          ),
-        );
-
-        if (mounted) {
-          Navigator.pop(context);
-        }
-        return; // Exit early - MQTT handled the update
-      }
-
-      // MQTT not connected - fall back to REST/local webserver
-      AppConfig.configLog('MQTT not connected - using REST/local fallback');
-
-      // Check if offline mode is enabled
-      final isOffline = await _offlineModeService.isOfflineModeEnabled();
-      // Get effective local address (defaults to watertank.local)
-      final localAddress = widget.device.effectiveLocalAddress;
-
-      // Track what was updated
-      bool localUpdated = false;
-      bool serverUpdated = false;
-      String? actualDeviceIp;
-
-      // Check if device exists locally (returns actual IP if reachable, null if not)
-      actualDeviceIp = await _checkDeviceLocalStatus(localAddress);
-      final deviceExistsLocally = actualDeviceIp != null;
-      AppConfig.configLog('Device exists locally: $deviceExistsLocally ${actualDeviceIp != null ? "at $actualDeviceIp" : ""}');
-
-      // OFFLINE MODE: Only update local device
-      if (isOffline) {
-        if (!deviceExistsLocally) {
-          throw ApiException(
-            message: 'Device not reachable locally. Please check device address and connection.',
-          );
-        }
-
-        AppConfig.configLog('Offline mode: Updating local device only');
-        await _offlineDeviceService.updateDeviceConfig(
-          widget.device.deviceId,
-          _modifiedConfig,  // Send ALL fields
-          localIp: actualDeviceIp!,  // Use the actual IP that worked
-        );
-        localUpdated = true;
-
-        if (!mounted) return;
-
-        // Update provider with local data
-        final updatedDevice = widget.device.copyWith(deviceConfig: _modifiedConfig);
-        context.read<DeviceProvider>().setSelectedDevice(updatedDevice);
-      }
-      // ONLINE MODE
-      else {
-        // If device exists locally, ONLY update device (device will sync to server)
-        if (deviceExistsLocally) {
-          AppConfig.configLog('Online mode: Device exists locally, updating device only (device will sync to server)');
-          try {
-            await _offlineDeviceService.updateDeviceConfig(
-              widget.device.deviceId,
-              _modifiedConfig,  // Send ALL fields
-              localIp: actualDeviceIp!,  // Use the actual IP that worked
-            );
-            localUpdated = true;
-
-            if (!mounted) return;
-
-            // Check if we got a new IP from config and update it
-            final newIp = _modifiedConfig['ip_address']?.value?.toString();
-            final currentIp = widget.device.localIp;
-            if (newIp != null && newIp.isNotEmpty && newIp != currentIp) {
-              AppConfig.configLog('Updating device local IP: $currentIp → $newIp');
-              final updatedDevice = widget.device.copyWith(
-                deviceConfig: _modifiedConfig,
-                localIp: newIp,
-              );
-              context.read<DeviceProvider>().setSelectedDevice(updatedDevice);
-            } else {
-              final updatedDevice = widget.device.copyWith(deviceConfig: _modifiedConfig);
-              context.read<DeviceProvider>().setSelectedDevice(updatedDevice);
-            }
-          } catch (e) {
-            AppConfig.configLog('Local device update failed: $e');
-            // If local update fails, fall back to server
-            AppConfig.configLog('Falling back to server update...');
-            final updatedDevice = await _deviceService.updateDeviceConfig(
-              widget.device.deviceId,  // Use full deviceId, not short id
-              _modifiedConfig,  // Send ALL fields
-            );
-            serverUpdated = true;
-            context.read<DeviceProvider>().setSelectedDevice(updatedDevice);
-          }
-        }
-        // If device doesn't exist locally, update server
-        else {
-          AppConfig.configLog('Online mode: Device not found locally, updating server');
-          final updatedDevice = await _deviceService.updateDeviceConfig(
-            widget.device.deviceId,  // Use full deviceId, not short id
-            _modifiedConfig,  // Send ALL fields
-          );
-          serverUpdated = true;
-
-          if (!mounted) return;
-          context.read<DeviceProvider>().setSelectedDevice(updatedDevice);
-        }
-      }
+      final changed = <String, dynamic>{
+        for (final key in _changedFields) key: _modifiedConfig[key]!.value,
+      };
+      final target = await _offlineDeviceService.updateConfig(widget.device, changed);
 
       if (!mounted) return;
-
-      // Show success message with details
-      final updateTargets = <String>[];
-      if (localUpdated) updateTargets.add('device');
-      if (serverUpdated) updateTargets.add('server');
+      context.read<DeviceProvider>().setSelectedDevice(
+            widget.device.copyWith(deviceConfig: _modifiedConfig),
+          );
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Configuration updated on ${updateTargets.join(' and ')}. ${_changedFields.length} parameter(s) changed.',
+            '${_changedFields.length} setting(s) saved '
+            '${target == UpdateTarget.local ? 'on the device' : 'on the server'}.',
           ),
           backgroundColor: Colors.green,
           duration: const Duration(seconds: 2),
         ),
       );
-
-      // Navigate back (no need to trigger refresh, provider already updated)
-      if (mounted) {
-        Navigator.pop(context);
-      }
+      Navigator.pop(context);
     } on ApiException catch (e) {
-      setState(() {
-        _isSaving = false;
-      });
-
       if (!mounted) return;
-
+      setState(() => _isSaving = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(e.message),
-          backgroundColor: Colors.red,
-          duration: const Duration(seconds: 4),
-        ),
+        SnackBar(content: Text(e.message), backgroundColor: Colors.red, duration: const Duration(seconds: 4)),
       );
     } catch (e) {
-      setState(() {
-        _isSaving = false;
-      });
-
       if (!mounted) return;
-
+      setState(() => _isSaving = false);
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('An unexpected error occurred. Please try again.'),
@@ -289,40 +119,6 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
         ),
       );
     }
-  }
-
-  /// Check if device exists locally by checking config endpoint
-  /// Returns the actual IP address that worked (normal IP or AP mode IP)
-  Future<String?> _checkDeviceLocalStatus(String localIp) async {
-    // For regular network connections, just check if we can fetch device data
-    // The /status endpoint is primarily for AP mode (192.168.4.1)
-    try {
-      AppConfig.configLog('Checking device reachability at: $localIp');
-      // Try to fetch device data to verify it's reachable
-      await _offlineDeviceService.getDeviceLiveData(widget.device.deviceId, localIp: localIp);
-      AppConfig.configLog('✅ Device reachable at: $localIp');
-      return localIp;
-    } catch (e) {
-      AppConfig.configLog('Device not reachable at regular address ($localIp): $e');
-    }
-
-    // Try AP mode address (192.168.4.1) as fallback - use /status endpoint for AP mode
-    const apModeIp = '192.168.4.1';
-    try {
-      AppConfig.configLog('Trying AP mode address: $apModeIp');
-      final response = await _offlineDeviceService.checkDeviceStatus(apModeIp, widget.device.deviceId);
-
-      // Check if status is "ready" and deviceId matches
-      if (response['status'] == 'ready' && response['deviceId'] == widget.device.deviceId) {
-        AppConfig.configLog('✅ Device reachable in AP mode at: $apModeIp');
-        return apModeIp;
-      }
-    } catch (e) {
-      AppConfig.configLog('Device not reachable in AP mode ($apModeIp): $e');
-    }
-
-    // Device not reachable at either address
-    return null;
   }
 
   /// Handle device removal
@@ -510,7 +306,7 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
                   )
                 else
                   ..._modifiedConfig.entries
-                      .where((entry) => !entry.value.hidden) // Filter out hidden fields
+                      .where((entry) => !entry.value.hidden && !entry.value.system && !AppConfig.isSystemControl(entry.key))
                       .map((entry) {
                     return _buildConfigField(entry.key, entry.value);
                   }),
@@ -654,7 +450,7 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
               children: [
                 Expanded(
                   child: Text(
-                    param.label,
+                    FieldView.niceLabel(key, param.label),
                     style: Theme.of(context).textTheme.titleSmall?.copyWith(
                           fontWeight: FontWeight.bold,
                         ),

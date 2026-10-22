@@ -5,6 +5,7 @@ import '../config/app_config.dart';
 import '../services/offline_mode_service.dart';
 import 'signup_screen.dart';
 import 'device_list_screen.dart';
+import 'qr_scan_screen.dart';
 
 /// Login screen with email/password authentication
 class LoginScreen extends StatefulWidget {
@@ -39,13 +40,100 @@ class _LoginScreenState extends State<LoginScreen> {
       keepLoggedIn: _keepLoggedIn,
     );
 
-    if (success && mounted) {
-      // Navigation is handled by the parent widget
-      // based on the auth state change
+    // On success the parent widget switches screens.
+    if (!success && mounted && authProvider.twoFactorPending) {
+      await _showTwoFactorDialog();
     }
   }
 
+  /// Ask for the 2FA code: emailed code by default, or an authenticator app
+  Future<void> _showTwoFactorDialog() async {
+    final codeController = TextEditingController();
+    bool authenticatorApp = false;
+    final authProvider = context.read<AuthProvider>();
+
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Two-factor sign in'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(authenticatorApp
+                  ? 'Enter the 6-digit code from your authenticator app.'
+                  : 'We emailed you a code. Enter it below.'),
+              const SizedBox(height: 12),
+              TextField(
+                controller: codeController,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'Code'),
+              ),
+              Consumer<AuthProvider>(
+                builder: (context, auth, _) => auth.error == null
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(auth.error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                      ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                children: [
+                  TextButton(
+                    onPressed: () => setDialogState(() => authenticatorApp = !authenticatorApp),
+                    child: Text(authenticatorApp ? 'Use email code instead' : 'Use authenticator app'),
+                  ),
+                  if (!authenticatorApp)
+                    TextButton(
+                      onPressed: () async {
+                        await authProvider.resendTwoFactorCode();
+                        if (ctx.mounted) {
+                          ScaffoldMessenger.of(ctx).showSnackBar(
+                            const SnackBar(content: Text('Code sent again')),
+                          );
+                        }
+                      },
+                      child: const Text('Resend code'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                authProvider.cancelTwoFactor();
+                Navigator.pop(ctx);
+              },
+              child: const Text('Cancel'),
+            ),
+            Consumer<AuthProvider>(
+              builder: (context, auth, _) => FilledButton(
+                onPressed: auth.isLoading
+                    ? null
+                    : () async {
+                        final ok = await auth.verifyTwoFactor(
+                          codeController.text,
+                          authenticatorApp: authenticatorApp,
+                        );
+                        if (ok && ctx.mounted) Navigator.pop(ctx);
+                      },
+                child: const Text('Verify'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    codeController.dispose();
+  }
+
   Future<void> _handleUseOffline() async {
+    final authProvider = context.read<AuthProvider>();
     final offlineModeService = OfflineModeService();
     await offlineModeService.initialize();
 
@@ -53,8 +141,7 @@ class _LoginScreenState extends State<LoginScreen> {
     await offlineModeService.enableOfflineMode();
 
     // Clear auth provider state
-    final authProvider = context.read<AuthProvider>();
-    await authProvider.signOut();
+    await authProvider.signOut(keepDeviceTokens: true);
 
     if (mounted) {
       // Navigate to device list screen in offline mode
@@ -70,7 +157,6 @@ class _LoginScreenState extends State<LoginScreen> {
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final size = MediaQuery.of(context).size;
 
     return Scaffold(
       body: Container(
@@ -131,7 +217,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'IoT Device Management',
+                      'IoT Hub',
                       style: textTheme.titleMedium?.copyWith(
                         color: colorScheme.onSurfaceVariant,
                         fontWeight: FontWeight.w500,
@@ -235,9 +321,6 @@ class _LoginScreenState extends State<LoginScreen> {
                         validator: (value) {
                           if (value == null || value.isEmpty) {
                             return 'Please enter your password';
-                          }
-                          if (value.length < 6) {
-                            return 'Password must be at least 6 characters';
                           }
                           return null;
                         },
@@ -379,20 +462,39 @@ class _LoginScreenState extends State<LoginScreen> {
 
                     const SizedBox(height: 16),
 
-                    // Use Offline Button
-                    OutlinedButton.icon(
-                      onPressed: _handleUseOffline,
-                      icon: const Icon(Icons.wifi_off_rounded),
-                      label: const Text('Use Offline'),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 16,
-                          horizontal: 24,
+                    // Scan QR (no account) and Use Offline
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: () => Navigator.of(context).push(
+                              MaterialPageRoute(builder: (_) => const QrScanScreen()),
+                            ),
+                            icon: const Icon(Icons.qr_code_scanner_rounded),
+                            label: const Text('Scan QR'),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 16),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
                         ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _handleUseOffline,
+                            icon: const Icon(Icons.wifi_off_rounded),
+                            label: const Text('Use Offline'),
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 16),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
+                      ],
                     ),
 
                     const SizedBox(height: 8),

@@ -17,9 +17,14 @@ class ApiClient {
 
   ApiClient._internal();
 
+  /// Called when a signed-in request gets 401 (session expired or revoked).
+  /// AuthProvider sets this to send the user back to the login screen.
+  void Function()? onUnauthorized;
+
   /// Initialize the API client
   Future<void> initialize() async {
     if (_initialized) return;
+    assert(AppConfig.baseUrl.startsWith('https://'), 'Server must use HTTPS');
 
     // Use PersistCookieJar to save cookies to disk
     final Directory appDocDir = await getApplicationDocumentsDirectory();
@@ -35,34 +40,35 @@ class ApiClient {
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
-        'Origin': AppConfig.baseUrl, // Required by better-auth for mobile apps
+        // Better Auth checks trusted origins on POSTs
+        'Origin': AppConfig.baseUrl,
       },
     ));
 
     // Add cookie manager
     _dio.interceptors.add(CookieManager(_cookieJar));
 
-    // Add logging interceptor in debug mode
-    if (AppConfig.enableDebugMode && AppConfig.logApiCalls) {
-      _dio.interceptors.add(InterceptorsWrapper(
-        onRequest: (options, handler) {
-          AppConfig.apiLog('>> ${options.method} ${options.path}');
-          if (options.data != null) {
-            AppConfig.apiLog('>> Body: ${options.data}');
-          }
-          handler.next(options);
-        },
-        onResponse: (response, handler) {
-          AppConfig.apiLog('<< ${response.statusCode} ${response.requestOptions.path}');
-          AppConfig.apiLog('<< Response: ${response.data}');
-          handler.next(response);
-        },
-        onError: (error, handler) {
-          AppConfig.errorLog('API ${error.response?.statusCode ?? 'ERR'} ${error.requestOptions.path}: ${error.message}');
-          handler.next(error);
-        },
-      ));
-    }
+    // 401 handling + safe logging. Bodies are never logged: they can hold
+    // passwords, cookies, session tokens or app codes.
+    _dio.interceptors.add(InterceptorsWrapper(
+      onRequest: (options, handler) {
+        AppConfig.apiLog('>> ${options.method} ${options.path}');
+        handler.next(options);
+      },
+      onResponse: (response, handler) {
+        AppConfig.apiLog('<< ${response.statusCode} ${response.requestOptions.path}');
+        handler.next(response);
+      },
+      onError: (error, handler) {
+        final status = error.response?.statusCode;
+        AppConfig.apiLog('<< ${status ?? 'ERR'} ${error.requestOptions.path}');
+        final path = error.requestOptions.path;
+        if (status == 401 && !path.startsWith('/api/auth/')) {
+          onUnauthorized?.call();
+        }
+        handler.next(error);
+      },
+    ));
 
     _initialized = true;
   }

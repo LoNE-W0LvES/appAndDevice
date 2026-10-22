@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import '../services/api_client.dart';
 import '../services/auth_service.dart';
 import '../utils/api_exception.dart';
 
@@ -8,19 +9,23 @@ class AuthProvider with ChangeNotifier {
 
   bool _isAuthenticated = false;
   bool _isLoading = false;
+  bool _twoFactorPending = false;
   String? _error;
-  Map<String, dynamic>? _userData;
 
   bool get isAuthenticated => _isAuthenticated;
   bool get isLoading => _isLoading;
+
+  /// True after a sign-in that needs a 2FA code
+  bool get twoFactorPending => _twoFactorPending;
   String? get error => _error;
-  Map<String, dynamic>? get userData => _userData;
 
   /// Initialize the auth provider
   Future<void> initialize() async {
     _setLoading(true);
     try {
       await _authService.initialize();
+      // Session expired or revoked on a signed-in request: back to login
+      ApiClient().onUnauthorized = _onSessionExpired;
       _isAuthenticated = await _authService.isLoggedIn();
       _setError(null);
     } catch (e) {
@@ -31,7 +36,17 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  /// Sign in with email and password
+  void _onSessionExpired() {
+    if (!_isAuthenticated) return;
+    _authService.clearSession();
+    _isAuthenticated = false;
+    _error = 'Your session has expired. Please sign in again.';
+    notifyListeners();
+  }
+
+  /// Sign in with email and password.
+  /// Returns true when signed in; false on error or when a 2FA code is needed
+  /// (check [twoFactorPending]).
   Future<bool> signIn({
     required String email,
     required String password,
@@ -39,28 +54,71 @@ class AuthProvider with ChangeNotifier {
   }) async {
     _setLoading(true);
     _setError(null);
+    _twoFactorPending = false;
 
     try {
-      _userData = await _authService.signIn(
+      final result = await _authService.signIn(
         email: email,
         password: password,
         keepLoggedIn: keepLoggedIn,
       );
+      if (result == SignInResult.twoFactorRequired) {
+        _twoFactorPending = true;
+        // Email code is the default 2FA method
+        try {
+          await _authService.sendTwoFactorEmailCode();
+        } catch (_) {
+          // The user can still use an authenticator app code
+        }
+        _setLoading(false);
+        return false;
+      }
       _isAuthenticated = true;
       _setLoading(false);
-      notifyListeners();
       return true;
     } on ApiException catch (e) {
       _setError(e.message);
-      _isAuthenticated = false;
-      _setLoading(false);
-      return false;
     } catch (e) {
       _setError('An unexpected error occurred');
-      _isAuthenticated = false;
-      _setLoading(false);
-      return false;
     }
+    _isAuthenticated = false;
+    _setLoading(false);
+    return false;
+  }
+
+  /// Send the emailed 2FA code again
+  Future<void> resendTwoFactorCode() async {
+    try {
+      await _authService.sendTwoFactorEmailCode();
+    } on ApiException catch (e) {
+      _setError(e.message);
+    }
+  }
+
+  /// Finish 2FA with a code
+  Future<bool> verifyTwoFactor(String code, {required bool authenticatorApp}) async {
+    _setLoading(true);
+    _setError(null);
+    try {
+      await _authService.verifyTwoFactor(code: code, authenticatorApp: authenticatorApp);
+      _twoFactorPending = false;
+      _isAuthenticated = true;
+      _setLoading(false);
+      return true;
+    } on ApiException catch (e) {
+      _setError(e.message);
+    } catch (e) {
+      _setError('An unexpected error occurred');
+    }
+    _setLoading(false);
+    return false;
+  }
+
+  /// Leave the 2FA step and go back to email/password
+  void cancelTwoFactor() {
+    _twoFactorPending = false;
+    _error = null;
+    notifyListeners();
   }
 
   /// Sign up with email and password
@@ -73,35 +131,26 @@ class AuthProvider with ChangeNotifier {
     _setError(null);
 
     try {
-      _userData = await _authService.signUp(
-        email: email,
-        password: password,
-        name: name,
-      );
+      await _authService.signUp(email: email, password: password, name: name);
       _isAuthenticated = true;
       _setLoading(false);
-      notifyListeners();
       return true;
     } on ApiException catch (e) {
       _setError(e.message);
-      _isAuthenticated = false;
-      _setLoading(false);
-      return false;
     } catch (e) {
       _setError('An unexpected error occurred');
-      _isAuthenticated = false;
-      _setLoading(false);
-      return false;
     }
+    _isAuthenticated = false;
+    _setLoading(false);
+    return false;
   }
 
   /// Sign out
-  Future<void> signOut() async {
+  Future<void> signOut({bool keepDeviceTokens = false}) async {
     _setLoading(true);
     try {
-      await _authService.signOut();
+      await _authService.signOut(keepDeviceTokens: keepDeviceTokens);
       _isAuthenticated = false;
-      _userData = null;
       _setError(null);
     } catch (e) {
       _setError('Failed to sign out');
@@ -119,13 +168,11 @@ class AuthProvider with ChangeNotifier {
   Future<bool> checkLoginStatus() async {
     try {
       _isAuthenticated = await _authService.isLoggedIn();
-      notifyListeners();
-      return _isAuthenticated;
     } catch (e) {
       _isAuthenticated = false;
-      notifyListeners();
-      return false;
     }
+    notifyListeners();
+    return _isAuthenticated;
   }
 
   void _setLoading(bool loading) {
@@ -136,31 +183,5 @@ class AuthProvider with ChangeNotifier {
   void _setError(String? error) {
     _error = error;
     notifyListeners();
-  }
-
-  /// Save dashboard credentials
-  Future<void> saveDashboardCredentials({
-    required String username,
-    required String password,
-  }) async {
-    await _authService.saveDashboardCredentials(
-      username: username,
-      password: password,
-    );
-  }
-
-  /// Get dashboard username
-  Future<String?> getDashboardUsername() async {
-    return await _authService.getDashboardUsername();
-  }
-
-  /// Get dashboard password
-  Future<String?> getDashboardPassword() async {
-    return await _authService.getDashboardPassword();
-  }
-
-  /// Clear dashboard credentials
-  Future<void> clearDashboardCredentials() async {
-    await _authService.clearDashboardCredentials();
   }
 }

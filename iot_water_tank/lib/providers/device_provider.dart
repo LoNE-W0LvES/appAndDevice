@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../models/device.dart';
-import '../models/control_data.dart';
 import '../services/device_service.dart';
+import '../services/local_access_service.dart';
+import '../services/mdns_discovery_service.dart';
 import '../services/offline_mode_service.dart';
 import '../utils/api_exception.dart';
 import '../config/app_config.dart';
@@ -23,43 +24,35 @@ class DeviceProvider with ChangeNotifier {
       ? _devices
       : _devices.where((d) => d.projectId == _selectedProjectId).toList();
 
+  /// All devices, ignoring the project filter
+  List<Device> get allDevices => _devices;
+
   Device? get selectedDevice => _selectedDevice;
   bool get isLoading => _isLoading;
   String? get error => _error;
   String? get selectedProjectId => _selectedProjectId;
 
-  /// Get available projects for filtering
-  Map<String, String> get projects {
-    return _deviceService.getProjects(_devices);
-  }
+  /// Projects in the device list: projectId -> name
+  Map<String, String> get projects => _deviceService.getProjects(_devices);
 
   /// Initialize the device provider
   Future<void> initialize() async {
     try {
       await _deviceService.initialize();
       await _offlineModeService.initialize();
-
-      // Start auto-refresh timer - polls devices every 5 seconds
       _startAutoRefresh();
     } catch (e) {
       _setError('Failed to initialize device service');
     }
   }
 
-  /// Start automatic device list refresh
-  /// NOTE: This refreshes the DEVICE LIST, not real-time data
-  /// Real-time data comes from MQTT or the dashboard screen's own polling
-  /// Device list only needs refresh occasionally (e.g., to check online status)
+  /// Refresh the device list now and then (online status in the list).
+  /// The device screen polls its own device faster.
   void _startAutoRefresh() {
-    _autoRefreshTimer?.cancel(); // Cancel existing timer if any
-    // Refresh device list every 60 seconds (not 5 seconds!)
-    // This is just to update online/offline status in the sidebar
-    // The dashboard uses MQTT for real-time updates
+    _autoRefreshTimer?.cancel();
     _autoRefreshTimer = Timer.periodic(
-      const Duration(seconds: 60),
-      (timer) async {
-        // Only refresh if not currently loading and no device is selected
-        // When a device is selected, the dashboard handles its own updates
+      Duration(seconds: AppConfig.listPollSeconds),
+      (_) async {
         if (!_isLoading && _devices.isNotEmpty && _selectedDevice == null) {
           await refreshDevices(silent: true);
         }
@@ -67,7 +60,6 @@ class DeviceProvider with ChangeNotifier {
     );
   }
 
-  /// Stop automatic device refresh
   void stopAutoRefresh() {
     _autoRefreshTimer?.cancel();
     _autoRefreshTimer = null;
@@ -87,41 +79,22 @@ class DeviceProvider with ChangeNotifier {
     }
 
     try {
-      // Check if offline mode is enabled
-      final isOffline = await _offlineModeService.isOfflineModeEnabled();
-
-      if (isOffline) {
-        // Load offline devices from local storage
+      if (await _offlineModeService.isOfflineModeEnabled()) {
         final offlineDevices = await _offlineModeService.getOfflineDevices();
-
-        // Convert offline devices to Device models (with minimal data)
-        _devices = offlineDevices.map((offlineDevice) {
-          return Device(
-            id: offlineDevice.deviceId,
-            deviceId: offlineDevice.deviceId,
-            name: offlineDevice.deviceName,
-            projectId: AppConfig.projectId,
-            projectName: 'Offline Mode',
-            deviceConfig: {},
-            controlData: {},
-            telemetryData: {},
-            isActive: false, // We'll update this when we fetch live data
-            localIp: offlineDevice.localIp,
-          );
-        }).toList();
-
-        AppConfig.offlineLog('Loaded ${_devices.length} offline devices');
-        if (!silent) _setLoading(false);
+        _devices = offlineDevices
+            .map((d) => Device(
+                  id: d.deviceId,
+                  deviceId: d.deviceId,
+                  name: d.deviceName,
+                  projectName: 'Offline Mode',
+                  localIp: d.localIp,
+                ))
+            .toList();
       } else {
-        // Online mode: Fetch from server (but will try local first internally)
-        _devices = await _deviceService.getDevices(
-          assignedOnly: assignedOnly,
-          projectId: AppConfig.projectId, // Use configured project ID
-        );
-        if (!silent) _setLoading(false);
+        _devices = await _deviceService.getDevices(assignedOnly: assignedOnly);
       }
-
-      // Notify listeners even in silent mode to update UI with new data
+      _registerForLocalAccess(_devices);
+      if (!silent) _setLoading(false);
       if (silent) notifyListeners();
     } on ApiException catch (e) {
       if (!silent) {
@@ -136,105 +109,48 @@ class DeviceProvider with ChangeNotifier {
     }
   }
 
+  /// Let local discovery and token lookup know about these devices
+  void _registerForLocalAccess(List<Device> devices) {
+    final local = LocalAccessService();
+    final mdns = MdnsDiscoveryService();
+    for (final d in devices) {
+      local.registerDevice(d.deviceId, d.id);
+      if (mdns.ipForDevice(d.deviceId) == null) mdns.setDeviceIp(d.deviceId, d.localIp);
+    }
+    mdns.startBackgroundChecks(devices.map((d) => d.deviceId).toList());
+  }
+
   /// Refresh devices (for pull-to-refresh and auto-refresh)
   Future<void> refreshDevices({bool silent = false}) async {
     await fetchDevices(silent: silent);
   }
 
-  /// Select a device by fetching from API
-  Future<void> selectDevice(String deviceId) async {
+  /// Load one device from the server. [id] is the server id (Device.id).
+  Future<void> selectDevice(String id) async {
     _setLoading(true);
     _setError(null);
-
     try {
-      _selectedDevice = await _deviceService.getDevice(deviceId);
-      _setLoading(false);
+      _selectedDevice = await _deviceService.getDevice(id);
+      _replaceInList(_selectedDevice!);
     } on ApiException catch (e) {
       _setError(e.message);
-      _setLoading(false);
     } catch (e) {
       _setError('Failed to fetch device details');
-      _setLoading(false);
     }
+    _setLoading(false);
   }
 
   /// Set selected device directly (without API call)
   void setSelectedDevice(Device device) {
     _selectedDevice = device;
+    _replaceInList(device);
     _error = null;
     notifyListeners();
   }
 
-  /// Update control data for the selected device
-  Future<bool> updateControl(
-    String controlKey,
-    dynamic value,
-    String type,
-  ) async {
-    if (_selectedDevice == null) {
-      _setError('No device selected');
-      return false;
-    }
-
-    try {
-      final updatedDevice = await _deviceService.updateSingleControl(
-        _selectedDevice!.id,
-        controlKey,
-        value,
-        type,
-      );
-
-      // Update the selected device
-      _selectedDevice = updatedDevice;
-
-      // Update the device in the list
-      final index = _devices.indexWhere((d) => d.id == updatedDevice.id);
-      if (index != -1) {
-        _devices[index] = updatedDevice;
-      }
-
-      notifyListeners();
-      return true;
-    } on ApiException catch (e) {
-      _setError(e.message);
-      return false;
-    } catch (e) {
-      _setError('Failed to update control');
-      return false;
-    }
-  }
-
-  /// Update multiple controls at once
-  Future<bool> updateControls(Map<String, ControlData> controlData) async {
-    if (_selectedDevice == null) {
-      _setError('No device selected');
-      return false;
-    }
-
-    try {
-      final updatedDevice = await _deviceService.updateControlData(
-        _selectedDevice!.id,
-        controlData,
-      );
-
-      // Update the selected device
-      _selectedDevice = updatedDevice;
-
-      // Update the device in the list
-      final index = _devices.indexWhere((d) => d.id == updatedDevice.id);
-      if (index != -1) {
-        _devices[index] = updatedDevice;
-      }
-
-      notifyListeners();
-      return true;
-    } on ApiException catch (e) {
-      _setError(e.message);
-      return false;
-    } catch (e) {
-      _setError('Failed to update controls');
-      return false;
-    }
+  void _replaceInList(Device device) {
+    final index = _devices.indexWhere((d) => d.id == device.id);
+    if (index != -1) _devices[index] = device;
   }
 
   /// Filter devices by project
@@ -243,20 +159,21 @@ class DeviceProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  /// Clear project filter
-  void clearProjectFilter() {
-    _selectedProjectId = null;
+  void clearProjectFilter() => setProjectFilter(null);
+
+  void clearError() => _setError(null);
+
+  void clearSelectedDevice() {
+    _selectedDevice = null;
     notifyListeners();
   }
 
-  /// Clear error message
-  void clearError() {
-    _setError(null);
-  }
-
-  /// Clear selected device
-  void clearSelectedDevice() {
+  /// Forget everything (sign out)
+  void clear() {
+    _devices = [];
     _selectedDevice = null;
+    _selectedProjectId = null;
+    _error = null;
     notifyListeners();
   }
 

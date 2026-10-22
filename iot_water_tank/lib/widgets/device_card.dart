@@ -77,9 +77,9 @@ class DeviceCard extends StatelessWidget {
               Row(
                 children: [
                   Icon(
-                    device.isActive ? Icons.check_circle : Icons.cancel,
+                    device.isOnline ? Icons.check_circle : Icons.cancel,
                     size: 16,
-                    color: device.isActive ? Colors.green : Colors.red,
+                    color: device.isOnline ? Colors.green : Colors.red,
                   ),
                   const SizedBox(width: 4),
                   Text(

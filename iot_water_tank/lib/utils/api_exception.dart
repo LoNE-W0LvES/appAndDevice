@@ -34,6 +34,10 @@ class ApiException implements Exception {
           message = data['error'].toString();
         } else if (statusCode == 401) {
           message = 'Unauthorized. Please login again.';
+        } else if (statusCode == 403) {
+          message = 'Not allowed.';
+        } else if (statusCode == 429) {
+          message = 'Too many requests. Please wait a moment.';
         } else if (statusCode == 404) {
           message = 'Resource not found';
         } else if (statusCode == 500) {
@@ -42,10 +46,10 @@ class ApiException implements Exception {
           message = 'Request failed with status code $statusCode';
         }
       } else if (error.message != null) {
-        message = error.message.toString();
+        message = 'Cannot reach the server. Check your internet connection.';
       }
     } catch (e) {
-      message = 'Failed to parse error: ${error.toString()}';
+      message = 'An unexpected error occurred';
     }
 
     return ApiException(

@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/wifi_setup_provider.dart';
-import '../providers/auth_provider.dart';
-import '../services/offline_mode_service.dart';
+import '../services/local_access_service.dart';
 import '../widgets/network_list_tile.dart';
 
 class WiFiSetupScreen extends StatefulWidget {
@@ -22,11 +21,7 @@ class WiFiSetupScreen extends StatefulWidget {
 class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
   final TextEditingController _ssidController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
-  final TextEditingController _dashboardUsernameController = TextEditingController();
-  final TextEditingController _dashboardPasswordController = TextEditingController();
-  final OfflineModeService _offlineModeService = OfflineModeService();
-
-  bool _isOfflineMode = false;
+  String? _hotspotPassword;
 
   @override
   void initState() {
@@ -35,48 +30,17 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final provider = context.read<WiFiSetupProvider>();
       provider.reset();
-      // Check offline mode
-      _checkOfflineMode();
       // Automatically check device connection
       _checkConnection();
-      // Load saved dashboard credentials (only in online mode)
-      _loadSavedCredentials();
+      _loadHotspotPassword();
     });
   }
 
-  Future<void> _checkOfflineMode() async {
-    await _offlineModeService.initialize();
-    final isOffline = await _offlineModeService.isOfflineModeEnabled();
-    setState(() {
-      _isOfflineMode = isOffline;
-    });
-  }
-
-  Future<void> _loadSavedCredentials() async {
-    // Skip loading credentials in offline mode
-    if (_isOfflineMode) {
-      print('[WiFiSetup] Offline mode: Skipping credential load');
-      return;
-    }
-
-    final authProvider = context.read<AuthProvider>();
-    final username = await authProvider.getDashboardUsername();
-    final password = await authProvider.getDashboardPassword();
-
-    print('[WiFiSetup] Loading saved credentials: username=$username, hasPassword=${password != null && password.isNotEmpty}');
-
-    if (username != null && username.isNotEmpty) {
-      setState(() {
-        _dashboardUsernameController.text = username;
-      });
-      print('[WiFiSetup] Username autofilled: $username');
-    }
-    if (password != null && password.isNotEmpty) {
-      setState(() {
-        _dashboardPasswordController.text = password;
-      });
-      print('[WiFiSetup] Password autofilled');
-    }
+  /// The device's setup-hotspot password, if the app got it from the server
+  Future<void> _loadHotspotPassword() async {
+    await LocalAccessService().fetchFromServer(widget.deviceId);
+    final pass = await LocalAccessService().getApPassword(widget.deviceId);
+    if (mounted && pass != null) setState(() => _hotspotPassword = pass);
   }
 
   Future<void> _checkConnection() async {
@@ -86,7 +50,7 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
 
   Future<void> _scanNetworks() async {
     final provider = context.read<WiFiSetupProvider>();
-    final success = await provider.scanWiFiNetworks(widget.deviceId);
+    final success = await provider.scanWiFiNetworks();
 
     if (success && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -100,44 +64,18 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
 
   Future<void> _saveCredentials() async {
     final provider = context.read<WiFiSetupProvider>();
-    final authProvider = context.read<AuthProvider>();
-
-    // Update provider with text field values
     provider.setSelectedSSID(_ssidController.text);
     provider.setPassword(_passwordController.text);
-    provider.setDashboardUsername(_dashboardUsernameController.text);
-    provider.setDashboardPassword(_dashboardPasswordController.text);
 
-    final success = await provider.saveWiFiCredentials(widget.deviceId);
-
+    final success = await provider.saveWiFiCredentials();
     if (success && mounted) {
-      // Save dashboard credentials for future autofill
-      final dashUsername = _dashboardUsernameController.text.trim();
-      final dashPassword = _dashboardPasswordController.text.trim();
-      print('[WiFiSetup] Saving credentials: username=$dashUsername, hasPassword=${dashPassword.isNotEmpty}');
-      if (dashUsername.isNotEmpty && dashPassword.isNotEmpty) {
-        await authProvider.saveDashboardCredentials(
-          username: dashUsername,
-          password: dashPassword,
-        );
-        print('[WiFiSetup] Dashboard credentials saved successfully');
-      } else {
-        print('[WiFiSetup] Skipping credential save (empty username or password)');
-      }
-
+      _passwordController.clear();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('WiFi credentials saved! Device is connecting...'),
+          content: Text('WiFi saved. The device is restarting and joining your network.'),
           backgroundColor: Colors.green,
         ),
       );
-
-      // Close the screen after 2 seconds
-      Future.delayed(const Duration(seconds: 2), () {
-        if (mounted) {
-          Navigator.of(context).pop();
-        }
-      });
     }
   }
 
@@ -145,8 +83,6 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
   void dispose() {
     _ssidController.dispose();
     _passwordController.dispose();
-    _dashboardUsernameController.dispose();
-    _dashboardPasswordController.dispose();
     super.dispose();
   }
 
@@ -234,13 +170,17 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
                           ),
                         ),
                         const SizedBox(height: 12),
-                        _buildInstructionStep('1', 'Press and hold the setup button on your device for 5 seconds'),
+                        _buildInstructionStep('1',
+                            'Start the setup hotspot: a device without WiFi starts it by itself. Otherwise hold OK for 3 s on the Network screen (full board) or hold the pump button for 5 s (basic board).'),
                         const SizedBox(height: 8),
-                        _buildInstructionStep('2', 'Device will create a hotspot named "AquaFlow-${widget.deviceId}"'),
+                        _buildInstructionStep('2',
+                            'In your phone WiFi settings, join the device hotspot (named like "watertank-…").'),
                         const SizedBox(height: 8),
-                        _buildInstructionStep('3', 'Connect your phone to this hotspot'),
+                        _buildInstructionStep('3', _hotspotPassword != null
+                            ? 'Hotspot password: $_hotspotPassword'
+                            : 'Hotspot password: shown on the device screen (Network page), on the QR sticker ("WiFi setup password"), or on the device page of the IoT Hub website.'),
                         const SizedBox(height: 8),
-                        _buildInstructionStep('4', 'Return to app and tap "Retry"'),
+                        _buildInstructionStep('4', 'Come back to the app and tap "Retry".'),
                       ],
                     ),
                   ),
@@ -308,6 +248,18 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (provider.notice != null) ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.amber.withOpacity(0.15),
+                border: Border.all(color: Colors.amber),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(provider.notice!),
+            ),
+            const SizedBox(height: 16),
+          ],
           // Scan WiFi button
           ElevatedButton.icon(
             onPressed: provider.isScanning ? null : _scanNetworks,
@@ -328,7 +280,7 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
 
           // Manual entry section
           Text(
-            'WiFi Credentials',
+            'WiFi network',
             style: theme.textTheme.titleMedium?.copyWith(
               fontWeight: FontWeight.bold,
             ),
@@ -376,56 +328,10 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
             onChanged: (value) => provider.setPassword(value),
           ),
 
-          // Dashboard Credentials section
-          const SizedBox(height: 24),
-
-          Text(
-            'Dashboard Credentials',
-            style: theme.textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          // Dashboard Username field
-          TextField(
-            controller: _dashboardUsernameController,
-            decoration: InputDecoration(
-              labelText: 'Dashboard Username',
-              hintText: 'Enter dashboard username',
-              prefixIcon: const Icon(Icons.person),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-              filled: true,
-              fillColor: isDark ? const Color(0xFF1F2937) : Colors.white,
-            ),
-            onChanged: (value) => provider.setDashboardUsername(value),
-          ),
-
           const SizedBox(height: 16),
-
-          // Dashboard Password field
-          TextField(
-            controller: _dashboardPasswordController,
-            obscureText: !provider.isDashboardPasswordVisible,
-            decoration: InputDecoration(
-              labelText: 'Dashboard Password',
-              hintText: 'Enter dashboard password',
-              prefixIcon: const Icon(Icons.vpn_key),
-              suffixIcon: IconButton(
-                icon: Icon(
-                  provider.isDashboardPasswordVisible ? Icons.visibility_off : Icons.visibility,
-                ),
-                onPressed: provider.toggleDashboardPasswordVisibility,
-              ),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(8),
-              ),
-              filled: true,
-              fillColor: isDark ? const Color(0xFF1F2937) : Colors.white,
-            ),
-            onChanged: (value) => provider.setDashboardPassword(value),
+          Text(
+            'Only the WiFi name and password are sent to the device.',
+            style: theme.textTheme.bodySmall,
           ),
 
           const SizedBox(height: 24),
@@ -526,7 +432,7 @@ class _WiFiSetupScreenState extends State<WiFiSetupScreen> {
         children: [
           CircularProgressIndicator(),
           SizedBox(height: 24),
-          Text('Saving WiFi credentials...'),
+          Text('Saving WiFi settings...'),
           SizedBox(height: 8),
           Text(
             'Device is connecting to WiFi',

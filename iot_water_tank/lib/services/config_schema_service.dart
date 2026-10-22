@@ -24,7 +24,7 @@ class ConfigSchemaService {
   Future<void> saveSchema(String deviceId, Map<String, DeviceConfigParameter> config) async {
     // Only save if config has full schema (not just values)
     final hasFullSchema = config.values.any((param) =>
-        param.label != null && param.label!.isNotEmpty);
+        param.label.isNotEmpty && param.label != param.key);
 
     if (!hasFullSchema) return;
 
@@ -102,15 +102,8 @@ class ConfigSchemaService {
       if (merged.containsKey(key)) {
         // Update value in existing schema
         final existing = merged[key]!;
-        merged[key] = DeviceConfigParameter(
-          key: existing.key,
-          label: existing.label,
-          type: existing.type,
+        merged[key] = existing.copyWith(
           value: valueParam.value, // Use new value
-          options: existing.options,
-          description: existing.description,
-          isSystem: existing.isSystem,
-          isHidden: existing.isHidden,
           lastModified: valueParam.lastModified ?? existing.lastModified,
         );
       } else {
@@ -125,7 +118,7 @@ class ConfigSchemaService {
   /// Check if config has full schema (not just values)
   bool hasFullSchema(Map<String, DeviceConfigParameter> config) {
     return config.values.any((param) =>
-        param.label != null && param.label!.isNotEmpty);
+        param.label.isNotEmpty && param.label != param.key);
   }
 
   /// Clear schema for a device

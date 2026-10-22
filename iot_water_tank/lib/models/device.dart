@@ -2,6 +2,7 @@ import 'package:equatable/equatable.dart';
 import 'control_data.dart';
 import 'telemetry_data.dart';
 import 'device_config_parameter.dart';
+import '../config/app_config.dart';
 
 /// Represents an IoT device
 class Device extends Equatable {
@@ -11,6 +12,7 @@ class Device extends Equatable {
   final String? description;
   final String? projectId;
   final String? projectName;
+  final String? projectCode; // e.g. "wt001"
   final Map<String, DeviceConfigParameter> deviceConfig;
   final Map<String, ControlData> controlData;
   final Map<String, TelemetryData> telemetryData;
@@ -18,7 +20,9 @@ class Device extends Equatable {
   final DateTime? lastSeen;
   final DateTime? createdAt;
   final DateTime? updatedAt;
-  final String? localIp; // Local IP address for offline mode
+  final String? localIp; // Local IP address (from server, mDNS or user)
+  final bool online; // Server: lastSeen within 2 minutes; local: reachable
+  final String? firmwareVersion;
 
   const Device({
     required this.id,
@@ -27,6 +31,7 @@ class Device extends Equatable {
     this.description,
     this.projectId,
     this.projectName,
+    this.projectCode,
     this.deviceConfig = const {},
     this.controlData = const {},
     this.telemetryData = const {},
@@ -35,22 +40,23 @@ class Device extends Equatable {
     this.createdAt,
     this.updatedAt,
     this.localIp,
+    this.online = false,
+    this.firmwareVersion,
   });
 
   /// Create from JSON
   factory Device.fromJson(Map<String, dynamic> json) {
     // Parse projectId - handle both string and object format
     String? projectId;
-    String? projectName;
+    String? projectName = json['projectName'] as String?;
+    String? projectCode = json['projectCode'] as String?;
     final projectIdValue = json['projectId'];
-    if (projectIdValue != null) {
-      if (projectIdValue is String) {
-        projectId = projectIdValue;
-        projectName = json['projectName'] as String?;
-      } else if (projectIdValue is Map<String, dynamic>) {
-        projectId = projectIdValue['projectId'] as String?;
-        projectName = projectIdValue['name'] as String?;
-      }
+    if (projectIdValue is String) {
+      projectId = projectIdValue;
+    } else if (projectIdValue is Map) {
+      projectId = (projectIdValue['id'] ?? projectIdValue['_id'] ?? projectIdValue['projectId'])?.toString();
+      projectName ??= projectIdValue['name'] as String?;
+      projectCode ??= (projectIdValue['code'] ?? projectIdValue['projectId']) as String?;
     }
 
     // Parse device config
@@ -116,27 +122,25 @@ class Device extends Equatable {
       });
     }
 
+    final deviceId = json['deviceId']?.toString() ?? '';
     return Device(
-      id: json['id'] as String,
-      name: json['name'] as String,
-      deviceId: json['deviceId'] as String,
+      id: (json['id'] ?? json['_id'] ?? deviceId).toString(),
+      name: json['name'] as String? ?? deviceId,
+      deviceId: deviceId,
       description: json['description'] as String?,
       projectId: projectId,
       projectName: projectName,
+      projectCode: projectCode,
       deviceConfig: config,
       controlData: controls,
       telemetryData: telemetry,
       isActive: json['isActive'] as bool? ?? false,
-      lastSeen: json['lastSeen'] != null
-          ? DateTime.parse(json['lastSeen'] as String)
-          : null,
-      createdAt: json['createdAt'] != null
-          ? DateTime.parse(json['createdAt'] as String)
-          : null,
-      updatedAt: json['updatedAt'] != null
-          ? DateTime.parse(json['updatedAt'] as String)
-          : null,
+      lastSeen: TelemetryData.parseTime(json['lastSeen']),
+      createdAt: TelemetryData.parseTime(json['createdAt']),
+      updatedAt: TelemetryData.parseTime(json['updatedAt']),
       localIp: json['localIp'] as String?,
+      online: json['online'] as bool? ?? false,
+      firmwareVersion: json['firmwareVersion'] as String?,
     );
   }
 
@@ -149,6 +153,7 @@ class Device extends Equatable {
       if (description != null) 'description': description,
       if (projectId != null) 'projectId': projectId,
       if (projectName != null) 'projectName': projectName,
+      if (projectCode != null) 'projectCode': projectCode,
       'deviceConfig': deviceConfig.map(
         (key, value) => MapEntry(key, value.toJson()),
       ),
@@ -163,6 +168,8 @@ class Device extends Equatable {
       if (createdAt != null) 'createdAt': createdAt!.toIso8601String(),
       if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
       if (localIp != null) 'localIp': localIp,
+      'online': online,
+      if (firmwareVersion != null) 'firmwareVersion': firmwareVersion,
     };
   }
 
@@ -173,7 +180,7 @@ class Device extends Equatable {
   Map<String, ControlData> getUserControls() {
     return Map.fromEntries(
       controlData.entries.where(
-        (entry) => !['force_update', 'config_update'].contains(entry.key),
+        (entry) => !AppConfig.isSystemControl(entry.key) && !entry.value.system,
       ),
     );
   }
@@ -182,54 +189,43 @@ class Device extends Equatable {
   Map<String, ControlData> getSystemControls() {
     return Map.fromEntries(
       controlData.entries.where(
-        (entry) => ['force_update', 'config_update'].contains(entry.key),
+        (entry) => AppConfig.isSystemControl(entry.key) || entry.value.system,
       ),
     );
   }
 
   /// Get status color based on device state
   String getStatusColor() {
-    if (!isActive) return 'grey';
+    if (online) return 'green';
     if (lastSeen == null) return 'grey';
-
-    final now = DateTime.now();
-    final difference = now.difference(lastSeen!).inSeconds;
-
-    if (difference < 60) return 'green'; // Active in last minute
-    if (difference < 300) return 'yellow'; // Active in last 5 minutes
-    return 'red'; // Inactive
+    return DateTime.now().difference(lastSeen!).inMinutes < 10 ? 'yellow' : 'red';
   }
 
   /// Get human-readable status
   String getStatusText() {
-    if (!isActive) return 'Inactive';
-    if (lastSeen == null) return 'Unknown';
-
-    final now = DateTime.now();
-    final difference = now.difference(lastSeen!);
-
-    if (difference.inSeconds < 60) {
-      return 'Active (${difference.inSeconds}s ago)';
-    } else if (difference.inMinutes < 60) {
-      return 'Active (${difference.inMinutes}m ago)';
-    } else if (difference.inHours < 24) {
-      return 'Active (${difference.inHours}h ago)';
-    } else {
-      return 'Active (${difference.inDays}d ago)';
-    }
+    if (online) return 'Online';
+    if (lastSeen == null) return 'Offline (never seen)';
+    return 'Offline (last seen $lastSeenText)';
   }
 
-  /// Get device online status from telemetry Status field
-  bool get isOnline {
-    final statusValue = telemetryData['Status']?.numberValue ?? 0.0;
-    return statusValue > 0;
+  /// Telemetry fields shown in the UI (system keys hidden)
+  Map<String, TelemetryData> getVisibleTelemetry() {
+    return Map.fromEntries(
+      telemetryData.entries.where((e) => !AppConfig.isSystemControl(e.key)),
+    );
   }
 
-  /// Get status value (1 = online, 0 = offline)
-  int get statusValue {
-    final statusValue = telemetryData['Status']?.numberValue ?? 0.0;
-    return statusValue.toInt();
+  /// Config fields shown in the UI (system and hidden keys removed)
+  Map<String, DeviceConfigParameter> getVisibleConfig() {
+    return Map.fromEntries(
+      deviceConfig.entries.where(
+        (e) => !AppConfig.isSystemControl(e.key) && !e.value.hidden && !e.value.system,
+      ),
+    );
   }
+
+  /// Device online status (server "online" flag, or reachable locally)
+  bool get isOnline => online;
 
   /// Get last seen text
   String get lastSeenText {
@@ -244,24 +240,10 @@ class Device extends Equatable {
     return '${difference.inDays}d ago';
   }
 
-  /// Get effective local address (defaults to device-specific mDNS hostname if not set)
-  String get effectiveLocalAddress {
-    if (localIp != null && localIp!.isNotEmpty) {
-      return localIp!;
-    }
-    // Construct mDNS hostname from device ID: wt001-DEV-02.local
-    // Extract the device identifier (everything before the MongoDB ObjectID part)
-    // deviceId format: "wt001-DEV-02-690e6a9d092433c0acfb9178"
-    // mDNS hostname: "wt001-DEV-02.local"
-    final parts = deviceId.split('-');
-    if (parts.length >= 3) {
-      // Take first 3 parts: wt001-DEV-02
-      final hostname = '${parts[0]}-${parts[1]}-${parts[2]}.local';
-      return hostname;
-    }
-    // Fallback if device ID format is unexpected
-    return '$deviceId.local';
-  }
+  /// Local address to try: the known IP, or null when unknown.
+  /// mDNS discovery fills in IPs by deviceId (see MdnsDiscoveryService).
+  String? get effectiveLocalAddress =>
+      (localIp != null && localIp!.isNotEmpty) ? localIp : null;
 
   /// Create a copy with updated fields
   Device copyWith({
@@ -271,6 +253,7 @@ class Device extends Equatable {
     String? description,
     String? projectId,
     String? projectName,
+    String? projectCode,
     Map<String, DeviceConfigParameter>? deviceConfig,
     Map<String, ControlData>? controlData,
     Map<String, TelemetryData>? telemetryData,
@@ -279,6 +262,8 @@ class Device extends Equatable {
     DateTime? createdAt,
     DateTime? updatedAt,
     String? localIp,
+    bool? online,
+    String? firmwareVersion,
   }) {
     return Device(
       id: id ?? this.id,
@@ -287,6 +272,7 @@ class Device extends Equatable {
       description: description ?? this.description,
       projectId: projectId ?? this.projectId,
       projectName: projectName ?? this.projectName,
+      projectCode: projectCode ?? this.projectCode,
       deviceConfig: deviceConfig ?? this.deviceConfig,
       controlData: controlData ?? this.controlData,
       telemetryData: telemetryData ?? this.telemetryData,
@@ -295,6 +281,8 @@ class Device extends Equatable {
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       localIp: localIp ?? this.localIp,
+      online: online ?? this.online,
+      firmwareVersion: firmwareVersion ?? this.firmwareVersion,
     );
   }
 
@@ -306,6 +294,7 @@ class Device extends Equatable {
         description,
         projectId,
         projectName,
+        projectCode,
         deviceConfig,
         controlData,
         telemetryData,
@@ -314,6 +303,8 @@ class Device extends Equatable {
         createdAt,
         updatedAt,
         localIp,
+        online,
+        firmwareVersion,
       ];
 
   @override

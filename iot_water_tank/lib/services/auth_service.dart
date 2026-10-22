@@ -1,10 +1,23 @@
-import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../config/app_config.dart';
 import 'api_client.dart';
+import 'local_access_service.dart';
 import '../utils/api_exception.dart';
 
-/// Authentication service for managing user sessions
+/// Result of a sign-in attempt
+enum SignInResult {
+  /// Signed in, session cookie stored
+  success,
+
+  /// Password was right but the account has 2FA: a code is needed
+  twoFactorRequired,
+}
+
+/// Authentication service (Better Auth over HTTPS, cookie session).
+///
+/// The session cookie (named __Secure-better-auth.session_token over HTTPS)
+/// is kept by the cookie jar; the app never reads or matches its name.
+/// The password is never stored on the phone.
 class AuthService {
   final ApiClient _apiClient = ApiClient();
   SharedPreferences? _prefs;
@@ -13,194 +26,127 @@ class AuthService {
   Future<void> initialize() async {
     _prefs = await SharedPreferences.getInstance();
     await _apiClient.initialize();
+
+    // Older app versions stored the login password in plain text. Remove it.
+    await _prefs?.remove(AppConfig.legacyDashboardUsernameKey);
+    await _prefs?.remove(AppConfig.legacyDashboardPasswordKey);
   }
 
   /// Sign in with email and password
-  Future<Map<String, dynamic>> signIn({
+  Future<SignInResult> signIn({
     required String email,
     required String password,
     bool keepLoggedIn = false,
   }) async {
-    try {
-      final response = await _apiClient.post(
-        AppConfig.signInEndpoint,
-        data: {
-          'email': email,
-          'password': password,
-        },
-      );
+    final response = await _apiClient.post(
+      AppConfig.signInEndpoint,
+      data: {'email': email, 'password': password},
+    );
 
-      if (response.statusCode == 200) {
-        // Check if we have the session cookie
-        final cookies = await _apiClient.getCookies(AppConfig.baseUrl);
-        print('[Auth] 🍪 All cookies retrieved: ${cookies.length}');
-        for (var cookie in cookies) {
-          print('[Auth] 🍪 Cookie: ${cookie.name} = ${cookie.value.substring(0, cookie.value.length > 20 ? 20 : cookie.value.length)}...');
-        }
+    final data = response.data;
+    await _saveKeepLoggedIn(keepLoggedIn);
 
-        final sessionCookie = cookies.firstWhere(
-          (cookie) => cookie.name == AppConfig.sessionCookieName,
-          orElse: () => Cookie('', ''),
-        );
-
-        print('[Auth] 🔑 Session cookie found: ${sessionCookie.value.isNotEmpty}');
-        print('[Auth] 🔑 Session cookie value length: ${sessionCookie.value.length}');
-
-        if (sessionCookie.value.isNotEmpty) {
-          // Save session state
-          await _saveSessionState(true);
-
-          // Save keep logged in preference
-          await _saveKeepLoggedIn(keepLoggedIn);
-
-          // Save login credentials as dashboard credentials for WiFi setup autofill
-          await saveDashboardCredentials(
-            username: email,
-            password: password,
-          );
-          print('[Auth] Login credentials saved as dashboard credentials');
-
-          // Return user data if available
-          final data = response.data;
-          if (data is Map<String, dynamic>) {
-            print('[Auth] ✅ Sign-in successful, returning user data');
-            return data;
-          }
-        } else {
-          print('[Auth] ❌ Session cookie is EMPTY!');
-        }
-      } else {
-        print('[Auth] ❌ Response status code is NOT 200: ${response.statusCode}');
-      }
-
-      throw ApiException(
-        message: 'Login failed. Please check your credentials.',
-        statusCode: response.statusCode,
-      );
-    } catch (e) {
-      if (e is ApiException) rethrow;
-      throw ApiException.fromError(e);
+    if (data is Map && data['twoFactorRedirect'] == true) {
+      return SignInResult.twoFactorRequired;
     }
+
+    if (await _hasValidSession()) {
+      await _saveSessionState(true);
+      return SignInResult.success;
+    }
+
+    throw ApiException(
+      message: _serverMessage(data) ?? 'Login failed. Please try again.',
+      statusCode: response.statusCode,
+    );
+  }
+
+  /// Ask the server to email a 2FA code
+  Future<void> sendTwoFactorEmailCode() async {
+    await _apiClient.post(AppConfig.sendOtpEndpoint, data: {});
+  }
+
+  /// Finish 2FA sign-in with a code.
+  /// [authenticatorApp] true = code from an authenticator app (TOTP),
+  /// false = code sent by email (OTP).
+  Future<void> verifyTwoFactor({
+    required String code,
+    required bool authenticatorApp,
+  }) async {
+    await _apiClient.post(
+      authenticatorApp ? AppConfig.verifyTotpEndpoint : AppConfig.verifyOtpEndpoint,
+      data: {'code': code.trim()},
+    );
+    if (!await _hasValidSession()) {
+      throw ApiException(message: 'Code accepted but no session was created. Please sign in again.');
+    }
+    await _saveSessionState(true);
   }
 
   /// Sign up with email and password
-  Future<Map<String, dynamic>> signUp({
+  Future<void> signUp({
     required String email,
     required String password,
     required String name,
   }) async {
-    try {
-      final response = await _apiClient.post(
-        AppConfig.signUpEndpoint,
-        data: {
-          'email': email,
-          'password': password,
-          'name': name,
-        },
-      );
+    final response = await _apiClient.post(
+      AppConfig.signUpEndpoint,
+      data: {'email': email, 'password': password, 'name': name},
+    );
 
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        // Check if we have the session cookie
-        final cookies = await _apiClient.getCookies(AppConfig.baseUrl);
-        final sessionCookie = cookies.firstWhere(
-          (cookie) => cookie.name == AppConfig.sessionCookieName,
-          orElse: () => Cookie('', ''),
-        );
-
-        if (sessionCookie.value.isNotEmpty) {
-          // Save session state
-          await _saveSessionState(true);
-
-          // Save signup credentials as dashboard credentials for WiFi setup autofill
-          await saveDashboardCredentials(
-            username: email,
-            password: password,
-          );
-          print('[Auth] Signup credentials saved as dashboard credentials');
-
-          // Return user data if available
-          final data = response.data;
-          if (data is Map<String, dynamic>) {
-            return data;
-          }
-        }
-      }
-
-      throw ApiException(
-        message: 'Sign up failed. Please try again.',
-        statusCode: response.statusCode,
-      );
-    } catch (e) {
-      if (e is ApiException) rethrow;
-      throw ApiException.fromError(e);
+    if (await _hasValidSession()) {
+      await _saveSessionState(true);
+      return;
     }
+
+    // Email verification is on: the account exists but has no session yet.
+    throw ApiException(
+      message: _serverMessage(response.data) ??
+          'Account created. Check your email to verify it, then sign in.',
+      statusCode: response.statusCode,
+    );
   }
 
-  /// Sign out
-  Future<void> signOut() async {
+  /// Sign out. [keepDeviceTokens] keeps local device tokens (used when
+  /// switching to offline mode, which still talks to devices locally).
+  Future<void> signOut({bool keepDeviceTokens = false}) async {
     try {
-      // Try to call the sign out endpoint
-      try {
-        await _apiClient.post(AppConfig.signOutEndpoint);
-      } catch (e) {
-        // Ignore errors from sign out endpoint
-        print('Sign out endpoint error: $e');
-      }
-
-      // Clear local session data
-      await _apiClient.clearCookies();
-      await _saveSessionState(false);
-      await _saveKeepLoggedIn(false); // Clear "keep logged in" preference
-    } catch (e) {
-      throw ApiException.fromError(e);
+      await _apiClient.post(AppConfig.signOutEndpoint, data: {});
+    } catch (_) {
+      // Ignore: the local session is cleared anyway
     }
+    await clearSession();
+    await _saveKeepLoggedIn(false);
+    if (!keepDeviceTokens) await LocalAccessService().clearAll();
   }
 
-  /// Check if user is logged in
+  /// Check if user is logged in (asks the server)
   Future<bool> isLoggedIn() async {
+    _prefs ??= await SharedPreferences.getInstance();
+
+    final keepLoggedIn = _prefs?.getBool(AppConfig.keepLoggedInKey) ?? false;
+    final hadSession = _prefs?.getBool(AppConfig.sessionStorageKey) ?? false;
+    if (!keepLoggedIn || !hadSession) {
+      await _saveSessionState(false);
+      return false;
+    }
+
     try {
-      _prefs ??= await SharedPreferences.getInstance();
-
-      // Check if user chose to stay logged in
-      final keepLoggedIn = _prefs?.getBool(AppConfig.keepLoggedInKey) ?? false;
-      print('[Auth] Checking login status: keepLoggedIn=$keepLoggedIn');
-
-      // If user didn't choose "keep me logged in", treat as logged out
-      if (!keepLoggedIn) {
-        print('[Auth] Keep me logged in is false, logging out');
-        await _saveSessionState(false);
-        return false;
-      }
-
-      final isLoggedIn = _prefs?.getBool(AppConfig.sessionStorageKey) ?? false;
-      print('[Auth] Session storage key: $isLoggedIn');
-
-      if (!isLoggedIn) {
-        print('[Auth] No session found in storage');
-        return false;
-      }
-
-      // Check if we have valid cookies
-      final cookies = await _apiClient.getCookies(AppConfig.baseUrl);
-      final sessionCookie = cookies.firstWhere(
-        (cookie) => cookie.name == AppConfig.sessionCookieName,
-        orElse: () => Cookie('', ''),
-      );
-
-      print('[Auth] Session cookie found: ${sessionCookie.value.isNotEmpty}');
-      print('[Auth] Session cookie value length: ${sessionCookie.value.length}');
-
-      return sessionCookie.value.isNotEmpty;
-    } catch (e) {
-      print('[Auth] Error checking login status: $e');
+      final valid = await _hasValidSession();
+      if (!valid) await clearSession();
+      return valid;
+    } on ApiException catch (e) {
+      // No network: trust the stored session so cached/offline data still works
+      if (e.statusCode == null || e.statusCode == 0) return true;
       return false;
     }
   }
 
-  /// Save session state to local storage
-  Future<void> _saveSessionState(bool isLoggedIn) async {
-    _prefs ??= await SharedPreferences.getInstance();
-    await _prefs?.setBool(AppConfig.sessionStorageKey, isLoggedIn);
+  /// GET /api/auth/get-session returns the session, or null when signed out
+  Future<bool> _hasValidSession() async {
+    final response = await _apiClient.get(AppConfig.getSessionEndpoint);
+    final data = response.data;
+    return data is Map && data['session'] != null;
   }
 
   /// Clear all session data
@@ -209,11 +155,14 @@ class AuthService {
     await _saveSessionState(false);
   }
 
-  /// Save keep logged in preference
+  Future<void> _saveSessionState(bool isLoggedIn) async {
+    _prefs ??= await SharedPreferences.getInstance();
+    await _prefs?.setBool(AppConfig.sessionStorageKey, isLoggedIn);
+  }
+
   Future<void> _saveKeepLoggedIn(bool keepLoggedIn) async {
     _prefs ??= await SharedPreferences.getInstance();
     await _prefs?.setBool(AppConfig.keepLoggedInKey, keepLoggedIn);
-    print('[Auth] Keep me logged in preference saved: $keepLoggedIn');
   }
 
   /// Get keep logged in preference
@@ -222,32 +171,12 @@ class AuthService {
     return _prefs?.getBool(AppConfig.keepLoggedInKey) ?? false;
   }
 
-  /// Save dashboard credentials
-  Future<void> saveDashboardCredentials({
-    required String username,
-    required String password,
-  }) async {
-    _prefs ??= await SharedPreferences.getInstance();
-    await _prefs?.setString(AppConfig.dashboardUsernameKey, username);
-    await _prefs?.setString(AppConfig.dashboardPasswordKey, password);
-  }
-
-  /// Get dashboard username
-  Future<String?> getDashboardUsername() async {
-    _prefs ??= await SharedPreferences.getInstance();
-    return _prefs?.getString(AppConfig.dashboardUsernameKey);
-  }
-
-  /// Get dashboard password
-  Future<String?> getDashboardPassword() async {
-    _prefs ??= await SharedPreferences.getInstance();
-    return _prefs?.getString(AppConfig.dashboardPasswordKey);
-  }
-
-  /// Clear dashboard credentials
-  Future<void> clearDashboardCredentials() async {
-    _prefs ??= await SharedPreferences.getInstance();
-    await _prefs?.remove(AppConfig.dashboardUsernameKey);
-    await _prefs?.remove(AppConfig.dashboardPasswordKey);
+  static String? _serverMessage(dynamic data) {
+    if (data is Map) {
+      final m = data['message'] ?? data['error'];
+      if (m is String && m.isNotEmpty) return m;
+      if (m is Map && m['message'] is String) return m['message'] as String;
+    }
+    return null;
   }
 }

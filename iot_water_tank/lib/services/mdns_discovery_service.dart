@@ -3,283 +3,263 @@ import 'package:dio/dio.dart';
 import 'package:nsd/nsd.dart';
 import '../config/app_config.dart';
 
-/// Service for discovering ESP32 devices via mDNS (Bonjour/Zeroconf)
-/// Resolves .local hostnames to actual IP addresses on Android
+/// Finds devices on the local network and decides LOCAL vs API per device.
 ///
-/// Connection logic:
-/// - Default: Try local first, fallback to API
-/// - If local fails 3 times: Switch to API mode
-/// - Background check every 2 min: If local available, switch back to LOCAL
-/// - Tap badge to manually toggle between LOCAL and API
+/// Discovery: browse the _http._tcp service (the hostname prefix, e.g.
+/// "watertank-<chip id>", is set per project, so it is not hard-coded),
+/// then ask each host GET /status (open, no token) for its deviceId.
+/// Older firmware only answers /<deviceId>/status, so known device IDs are
+/// also tried against hosts that did not identify themselves.
+///
+/// Connection order: LOCAL first (if found), then the cloud HTTPS API.
+/// After [AppConfig.mdnsMaxFailures] local failures the device uses the API
+/// until a background check finds it locally again.
 class MdnsDiscoveryService {
   static final MdnsDiscoveryService _instance = MdnsDiscoveryService._internal();
   factory MdnsDiscoveryService() => _instance;
   MdnsDiscoveryService._internal();
 
-  // In-memory cache of discovered IPs (cleared on app restart)
-  final Map<String, String> _discoveredIps = {};
+  static const String serviceType = '_http._tcp';
 
-  // Reachability tracking per device
+  /// deviceId -> IP address
+  final Map<String, String> _deviceIps = {};
+
+  /// mDNS service name -> IP address (hosts not yet matched to a device)
+  final Map<String, String> _hostIps = {};
+
   final Map<String, bool> _localReachable = {};
   final Map<String, int> _consecutiveFailures = {};
-
-  // Track if user manually forced API mode (tap to toggle)
   final Map<String, bool> _forcedApiMode = {};
 
-  // Callback for mode changes (to notify UI)
+  /// Called when a device switches between LOCAL and API
   void Function(String deviceId, bool isUsingLocal)? onModeChanged;
 
-  // Background check timer
   Timer? _backgroundCheckTimer;
-
-  // Dio instance for health checks
-  Dio? _healthCheckDio;
-
   Discovery? _discovery;
   bool _isDiscovering = false;
 
-  // Configuration (from AppConfig)
+  final Dio _dio = Dio(BaseOptions(
+    connectTimeout: Duration(seconds: AppConfig.mdnsHealthCheckTimeout),
+    receiveTimeout: Duration(seconds: AppConfig.mdnsHealthCheckTimeout + 1),
+    validateStatus: (status) => status != null && status < 500,
+  ));
+
   int get maxConsecutiveFailures => AppConfig.mdnsMaxFailures;
   Duration get backgroundCheckInterval => Duration(minutes: AppConfig.mdnsBackgroundCheckMinutes);
-  Duration get healthCheckTimeout => Duration(seconds: AppConfig.mdnsHealthCheckTimeout);
 
-  /// Check if currently using local mode for a device
+  // ---------------------------------------------------------------------------
+  // Mode (LOCAL vs API)
+  // ---------------------------------------------------------------------------
+
+  /// True when the app should talk to the device locally
   bool isUsingLocal(String deviceId) {
-    // If user forced API mode, not using local
-    if (_forcedApiMode[deviceId] == true) {
-      return false;
-    }
-    // Otherwise, use local if it's reachable
+    if (_forcedApiMode[deviceId] == true) return false;
+    if (ipForDevice(deviceId) == null) return false;
     return _localReachable[deviceId] ?? true;
   }
 
-  /// Toggle between LOCAL and API mode
-  /// Returns true if now using LOCAL, false if using API
-  bool toggleMode(String deviceId) {
-    final currentlyLocal = isUsingLocal(deviceId);
+  bool shouldTryLocal(String deviceId) => isUsingLocal(deviceId);
+  bool isLocalReachable(String deviceId) => isUsingLocal(deviceId);
 
-    if (currentlyLocal) {
-      // Switch to API
+  /// Toggle LOCAL <-> API. Returns true if now using LOCAL.
+  bool toggleMode(String deviceId) {
+    if (isUsingLocal(deviceId)) {
       _forcedApiMode[deviceId] = true;
-      AppConfig.offlineLog('[MODE] Device $deviceId: Switched to API');
       onModeChanged?.call(deviceId, false);
       return false;
-    } else {
-      // Switch to LOCAL - reset failure count and mark as reachable
-      _forcedApiMode[deviceId] = false;
-      _consecutiveFailures[deviceId] = 0;
-      _localReachable[deviceId] = true;
-      AppConfig.offlineLog('[MODE] Device $deviceId: Switched to LOCAL');
-      onModeChanged?.call(deviceId, true);
-      return true;
     }
-  }
-
-  /// Check if should try local connection
-  bool shouldTryLocal(String deviceId) {
+    _forcedApiMode[deviceId] = false;
+    _consecutiveFailures[deviceId] = 0;
+    _localReachable[deviceId] = true;
+    onModeChanged?.call(deviceId, true);
     return isUsingLocal(deviceId);
   }
 
-  /// Check if local device is reachable
-  bool isLocalReachable(String deviceId) {
-    return isUsingLocal(deviceId);
-  }
-
-  /// Get the resolved IP for a device (if available)
-  String? getResolvedIp(String deviceId) {
-    return _discoveredIps[deviceId];
-  }
-
-  /// Record a successful local connection
   void recordLocalSuccess(String deviceId) {
-    final wasUnreachable = _localReachable[deviceId] == false;
     _localReachable[deviceId] = true;
     _consecutiveFailures[deviceId] = 0;
-    // Only log when device becomes reachable again
-    if (wasUnreachable) {
-      AppConfig.offlineLog('[LOCAL] Device $deviceId is now reachable');
-    }
   }
 
-  /// Record a failed local connection
   void recordLocalFailure(String deviceId) {
     final failures = (_consecutiveFailures[deviceId] ?? 0) + 1;
     _consecutiveFailures[deviceId] = failures;
-
     if (failures >= maxConsecutiveFailures && _localReachable[deviceId] != false) {
       _localReachable[deviceId] = false;
-      _forcedApiMode[deviceId] = true;  // Auto-switch to API
-      AppConfig.offlineLog('[MODE] Device $deviceId: LOCAL failed $failures times - switching to API');
+      _forcedApiMode[deviceId] = true;
+      AppConfig.offlineLog('[MODE] $deviceId: LOCAL failed $failures times, using API');
       onModeChanged?.call(deviceId, false);
     }
   }
 
-  /// Start background reachability checks
-  void startBackgroundChecks(List<String> deviceIds, Map<String, String> deviceLocalIps) {
-    _backgroundCheckTimer?.cancel();
-
-    _healthCheckDio ??= Dio(BaseOptions(
-      connectTimeout: healthCheckTimeout,
-      receiveTimeout: healthCheckTimeout,
-    ));
-
-    _backgroundCheckTimer = Timer.periodic(backgroundCheckInterval, (timer) async {
-      for (final deviceId in deviceIds) {
-        final isUsingApi = _forcedApiMode[deviceId] == true;
-
-        // Check local reachability if currently using API
-        if (isUsingApi) {
-          final localIp = deviceLocalIps[deviceId];
-          if (localIp != null && localIp.isNotEmpty) {
-            final isReachable = await _checkDeviceReachability(deviceId, localIp);
-
-            // If local became available, auto-switch to LOCAL
-            if (isReachable) {
-              _forcedApiMode[deviceId] = false;
-              AppConfig.offlineLog('[MODE] Device $deviceId: LOCAL is now available - switching to LOCAL');
-              onModeChanged?.call(deviceId, true);
-            }
-          }
-        }
-      }
-    });
+  void resetReachability(String deviceId) {
+    _localReachable.remove(deviceId);
+    _consecutiveFailures.remove(deviceId);
+    _forcedApiMode.remove(deviceId);
   }
 
-  /// Stop background checks
-  void stopBackgroundChecks() {
-    _backgroundCheckTimer?.cancel();
-    _backgroundCheckTimer = null;
+  void resetAllReachability() {
+    _localReachable.clear();
+    _consecutiveFailures.clear();
+    _forcedApiMode.clear();
   }
 
-  /// Check if a specific device is reachable
-  Future<bool> _checkDeviceReachability(String deviceId, String localIp) async {
-    try {
-      // Resolve address if needed
-      String resolvedIp = localIp;
-      if (localIp.endsWith('.local')) {
-        final cached = _discoveredIps[localIp.replaceAll('.local', '')];
-        if (cached != null) {
-          resolvedIp = cached;
-        } else {
-          final discovered = await discoverDevice(localIp, timeout: const Duration(seconds: 2));
-          if (discovered != null) {
-            resolvedIp = discovered;
-          } else {
-            return false;
-          }
-        }
-      }
+  // ---------------------------------------------------------------------------
+  // Addresses
+  // ---------------------------------------------------------------------------
 
-      // Try to reach the device status endpoint
-      final url = 'http://$resolvedIp/$deviceId/status';
-      final response = await _healthCheckDio!.get(url);
+  /// Known local IP of a device (from discovery or set by the user/server)
+  String? ipForDevice(String deviceId) => _deviceIps[deviceId];
 
-      if (response.statusCode == 200) {
-        _localReachable[deviceId] = true;
-        _consecutiveFailures[deviceId] = 0;
-        AppConfig.offlineLog('[LOCAL] Device $deviceId is now reachable');
-        return true;
-      }
-    } catch (e) {
-      // Silent - device still unreachable
+  /// Set a device's IP (from the server's localIp field or the user)
+  void setDeviceIp(String deviceId, String? ip) {
+    if (ip != null && ip.isNotEmpty) _deviceIps[deviceId] = ip;
+  }
+
+  /// All deviceId -> IP matches found so far
+  Map<String, String> get discoveredDevices => Map.unmodifiable(_deviceIps);
+
+  /// Resolve an address: an IP stays as is, "name.local" uses discovery
+  Future<String> resolveAddress(String address) async {
+    if (RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(address)) return address;
+    if (address.endsWith('.local')) {
+      final name = address.substring(0, address.length - '.local'.length);
+      final cached = _hostIps[name];
+      if (cached != null) return cached;
+      await discoverDevices(timeout: const Duration(seconds: 3));
+      return _hostIps[name] ?? address;
     }
-
-    return false;
+    return address;
   }
 
-  /// Force check reachability for a device (manual refresh)
-  Future<bool> checkReachability(String deviceId, String localIp) async {
-    return await _checkDeviceReachability(deviceId, localIp);
-  }
+  // ---------------------------------------------------------------------------
+  // Discovery
+  // ---------------------------------------------------------------------------
 
-  /// Get discovered IP for a hostname
-  String? getDiscoveredIp(String hostname) {
-    final cleanHostname = hostname.replaceAll('.local', '');
-    return _discoveredIps[cleanHostname];
-  }
-
-  /// Discover all ESP32 devices on the network
-  /// Returns a map of hostname -> IP address
-  Future<Map<String, String>> discoverDevices(
-      {Duration timeout = const Duration(seconds: 5)}) async {
-    if (_isDiscovering) {
-      AppConfig.offlineLog('[mDNS] Discovery already in progress, skipping...');
-      return _discoveredIps;
-    }
-
+  /// Browse the network, then match hosts to device IDs.
+  /// [knownDeviceIds] are tried against hosts that did not identify
+  /// themselves (older firmware). Returns deviceId -> IP.
+  Future<Map<String, String>> discoverDevices({
+    Duration timeout = const Duration(seconds: 5),
+    List<String> knownDeviceIds = const [],
+  }) async {
+    if (_isDiscovering) return discoveredDevices;
     _isDiscovering = true;
 
-    final completer = Completer<Map<String, String>>();
-    Timer? timeoutTimer;
-
     try {
-      _discovery = await startDiscovery('_http._tcp');
+      _discovery = await startDiscovery(serviceType, ipLookupType: IpLookupType.v4);
       _discovery!.addServiceListener((service, status) {
-        if (status == ServiceStatus.found &&
-            service.name != null &&
-            service.host != null) {
-          final cleanHostname = service.name!.replaceAll('._http._tcp', '');
-          _discoveredIps[cleanHostname] = service.host!;
-        }
+        if (status != ServiceStatus.found || service.name == null) return;
+        final ip = (service.addresses?.isNotEmpty ?? false)
+            ? service.addresses!.first.address
+            : service.host;
+        if (ip != null && ip.isNotEmpty) _hostIps[service.name!] = ip;
       });
-
-      timeoutTimer = Timer(timeout, () {
-        if (!completer.isCompleted) {
-          _stopDiscovery();
-          completer.complete(_discoveredIps);
-        }
-      });
-
-      return await completer.future;
+      await Future.delayed(timeout);
     } catch (e) {
       AppConfig.errorLog('[mDNS] Discovery failed', error: e);
-      return _discoveredIps;
     } finally {
+      await _stopDiscovery();
       _isDiscovering = false;
+    }
+
+    await _identifyHosts(knownDeviceIds);
+    return discoveredDevices;
+  }
+
+  /// Ask each discovered host which device it is
+  Future<void> _identifyHosts(List<String> knownDeviceIds) async {
+    final unmatched = <String>[];
+    await Future.wait(_hostIps.values.toSet().map((ip) async {
+      final id = await _askDeviceId(ip);
+      if (id != null) {
+        _deviceIps[id] = ip;
+      } else {
+        unmatched.add(ip);
+      }
+    }));
+
+    // Older firmware: only /<deviceId>/status answers
+    for (final deviceId in knownDeviceIds) {
+      if (_deviceIps.containsKey(deviceId)) continue;
+      for (final ip in unmatched) {
+        if (await _answersAs(ip, deviceId)) {
+          _deviceIps[deviceId] = ip;
+          break;
+        }
+      }
+    }
+  }
+
+  Future<String?> _askDeviceId(String ip) async {
+    try {
+      final response = await _dio.get('http://$ip/status');
+      final data = response.data;
+      if (response.statusCode == 200 && data is Map && data['deviceId'] is String) {
+        final id = data['deviceId'] as String;
+        return id.isEmpty ? null : id;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<bool> _answersAs(String ip, String deviceId) async {
+    try {
+      final response = await _dio.get('http://$ip/$deviceId/status');
+      return response.statusCode == 200;
+    } catch (_) {
+      return false;
     }
   }
 
   Future<void> _stopDiscovery() async {
     if (_discovery != null) {
-      await stopDiscovery(_discovery!);
+      try {
+        await stopDiscovery(_discovery!);
+      } catch (_) {}
       _discovery = null;
     }
   }
 
-  /// Discover a specific device by hostname
-  Future<String?> discoverDevice(String hostname,
-      {Duration timeout = const Duration(seconds: 3)}) async {
-    final cleanHostname = hostname.replaceAll('.local', '');
+  // ---------------------------------------------------------------------------
+  // Background checks
+  // ---------------------------------------------------------------------------
 
-    if (_discoveredIps.containsKey(cleanHostname)) {
-      return _discoveredIps[cleanHostname];
-    }
+  /// Check a device that is on API mode now and then; switch back to LOCAL
+  /// when it answers again.
+  void startBackgroundChecks(List<String> deviceIds) {
+    _backgroundCheckTimer?.cancel();
+    _backgroundCheckTimer = Timer.periodic(backgroundCheckInterval, (_) async {
+      for (final deviceId in deviceIds) {
+        if (_forcedApiMode[deviceId] != true) continue;
+        if (await checkReachability(deviceId)) {
+          _forcedApiMode[deviceId] = false;
+          onModeChanged?.call(deviceId, true);
+        }
+      }
+    });
+  }
 
-    await discoverDevices(timeout: timeout);
-    return _discoveredIps[cleanHostname];
+  void stopBackgroundChecks() {
+    _backgroundCheckTimer?.cancel();
+    _backgroundCheckTimer = null;
+  }
+
+  /// Is the device answering at its known IP?
+  Future<bool> checkReachability(String deviceId) async {
+    final ip = ipForDevice(deviceId);
+    if (ip == null) return false;
+    final ok = await _answersAs(ip, deviceId) || (await _askDeviceId(ip)) == deviceId;
+    if (ok) recordLocalSuccess(deviceId);
+    return ok;
   }
 
   void clearCache() {
-    _discoveredIps.clear();
-  }
-
-  /// Reset reachability status for a device (force retry)
-  void resetReachability(String deviceId) {
-    _localReachable.remove(deviceId);
-    _consecutiveFailures.remove(deviceId);
-  }
-
-  /// Reset all reachability statuses
-  void resetAllReachability() {
-    _localReachable.clear();
-    _consecutiveFailures.clear();
+    _hostIps.clear();
+    _deviceIps.clear();
   }
 
   Future<void> dispose() async {
     stopBackgroundChecks();
     await _stopDiscovery();
-    _discoveredIps.clear();
-    _localReachable.clear();
-    _consecutiveFailures.clear();
   }
 }

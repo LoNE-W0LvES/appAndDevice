@@ -6,6 +6,7 @@ import '../providers/device_provider.dart';
 import '../services/device_service.dart';
 import '../services/offline_mode_service.dart';
 import '../services/offline_device_service.dart';
+import '../services/mdns_discovery_service.dart';
 import '../utils/api_exception.dart';
 import 'water_tank_control_screen.dart';
 import 'device_config_edit_screen.dart';
@@ -206,6 +207,12 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
 
     try {
       await _offlineModeService.updateDeviceIp(widget.device.deviceId, newIp);
+      final mdns = MdnsDiscoveryService();
+      if (newIp.isNotEmpty) {
+        mdns.setDeviceIp(widget.device.deviceId, await mdns.resolveAddress(newIp));
+        mdns.resetReachability(widget.device.deviceId);
+      }
+      if (!mounted) return;
 
       setState(() {
         _isEditingIp = false;
@@ -367,7 +374,9 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                                           child: Text(
                                             widget.device.localIp?.isNotEmpty == true
                                                 ? widget.device.localIp!
-                                                : '${widget.device.effectiveLocalAddress} (auto)',
+                                                : (MdnsDiscoveryService().ipForDevice(widget.device.deviceId) != null
+                                                    ? '${MdnsDiscoveryService().ipForDevice(widget.device.deviceId)} (found on network)'
+                                                    : 'Not found on this network'),
                                             style: textTheme.bodyMedium?.copyWith(
                                               fontWeight: FontWeight.w500,
                                               color: widget.device.localIp?.isNotEmpty == true
@@ -433,17 +442,17 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                                     vertical: 6,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: widget.device.isActive
+                                    color: widget.device.isOnline
                                         ? Colors.green.withOpacity(0.2)
                                         : Colors.grey.withOpacity(0.2),
                                     borderRadius: BorderRadius.circular(16),
                                   ),
                                   child: Text(
-                                    widget.device.isActive
+                                    widget.device.isOnline
                                         ? 'Active'
                                         : 'Inactive',
                                     style: TextStyle(
-                                      color: widget.device.isActive
+                                      color: widget.device.isOnline
                                           ? Colors.green
                                           : Colors.grey,
                                       fontWeight: FontWeight.bold,
@@ -524,7 +533,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                         color: colorScheme.primary,
                       ),
                       title: const Text('Connection Configuration'),
-                      subtitle: const Text('WiFi and dashboard credentials'),
+                      subtitle: const Text('Set up the device WiFi from its setup hotspot'),
                       trailing: const Icon(Icons.arrow_forward_ios, size: 16),
                       onTap: () {
                         Navigator.push(

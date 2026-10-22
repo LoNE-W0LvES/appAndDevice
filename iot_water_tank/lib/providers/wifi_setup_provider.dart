@@ -20,11 +20,9 @@ class WiFiSetupProvider with ChangeNotifier {
   List<WiFiNetwork> _availableNetworks = [];
   String _selectedSSID = '';
   String _password = '';
-  String _dashboardUsername = '';
-  String _dashboardPassword = '';
   bool _isPasswordVisible = false;
-  bool _isDashboardPasswordVisible = false;
   bool _isScanning = false;
+  String? _notice;
 
   // Getters
   WiFiSetupStep get currentStep => _currentStep;
@@ -34,11 +32,11 @@ class WiFiSetupProvider with ChangeNotifier {
   List<WiFiNetwork> get availableNetworks => _availableNetworks;
   String get selectedSSID => _selectedSSID;
   String get password => _password;
-  String get dashboardUsername => _dashboardUsername;
-  String get dashboardPassword => _dashboardPassword;
   bool get isPasswordVisible => _isPasswordVisible;
-  bool get isDashboardPasswordVisible => _isDashboardPasswordVisible;
   bool get isScanning => _isScanning;
+
+  /// Non-blocking note (e.g. device not activated)
+  String? get notice => _notice;
 
   /// Reset state for new setup flow
   void reset() {
@@ -49,16 +47,14 @@ class WiFiSetupProvider with ChangeNotifier {
     _availableNetworks = [];
     _selectedSSID = '';
     _password = '';
-    _dashboardUsername = '';
-    _dashboardPassword = '';
     _isPasswordVisible = false;
-    _isDashboardPasswordVisible = false;
     _isScanning = false;
+    _notice = null;
     notifyListeners();
   }
 
   /// Check if device is ready for setup
-  Future<bool> checkDeviceConnection(String deviceId) async {
+  Future<bool> checkDeviceConnection(String? deviceId) async {
     _isLoading = true;
     _error = null;
     notifyListeners();
@@ -66,6 +62,10 @@ class WiFiSetupProvider with ChangeNotifier {
     try {
       _deviceStatus = await _wifiSetupService.checkDeviceStatus(deviceId);
 
+      if (_deviceStatus!.isNewFirmware && !_deviceStatus!.hasKey) {
+        _notice = 'This device is not activated yet (no device key). WiFi can be set now, '
+            'but it needs USB setup on the IoT Hub website before it can reach the cloud.';
+      }
       if (_deviceStatus!.isReady) {
         _currentStep = WiFiSetupStep.wifiConfiguration;
         _isLoading = false;
@@ -83,7 +83,7 @@ class WiFiSetupProvider with ChangeNotifier {
       notifyListeners();
       return false;
     } catch (e) {
-      _error = 'Failed to connect to device: ${e.toString()}';
+      _error = 'Failed to connect to the device';
       _isLoading = false;
       notifyListeners();
       return false;
@@ -91,13 +91,13 @@ class WiFiSetupProvider with ChangeNotifier {
   }
 
   /// Scan for WiFi networks
-  Future<bool> scanWiFiNetworks(String deviceId) async {
+  Future<bool> scanWiFiNetworks() async {
     _isScanning = true;
     _error = null;
     notifyListeners();
 
     try {
-      final response = await _wifiSetupService.scanWiFiNetworks(deviceId);
+      final response = await _wifiSetupService.scanWiFiNetworks();
       _availableNetworks = response.networks;
 
       // Sort networks by signal strength (strongest first)
@@ -112,7 +112,7 @@ class WiFiSetupProvider with ChangeNotifier {
       notifyListeners();
       return false;
     } catch (e) {
-      _error = 'Failed to scan WiFi networks: ${e.toString()}';
+      _error = 'Failed to scan WiFi networks';
       _isScanning = false;
       notifyListeners();
       return false;
@@ -131,32 +131,14 @@ class WiFiSetupProvider with ChangeNotifier {
     notifyListeners();
   }
 
-  /// Set dashboard username
-  void setDashboardUsername(String username) {
-    _dashboardUsername = username;
-    notifyListeners();
-  }
-
-  /// Set dashboard password
-  void setDashboardPassword(String password) {
-    _dashboardPassword = password;
-    notifyListeners();
-  }
-
   /// Toggle password visibility
   void togglePasswordVisibility() {
     _isPasswordVisible = !_isPasswordVisible;
     notifyListeners();
   }
 
-  /// Toggle dashboard password visibility
-  void toggleDashboardPasswordVisibility() {
-    _isDashboardPasswordVisible = !_isDashboardPasswordVisible;
-    notifyListeners();
-  }
-
   /// Save WiFi credentials to device
-  Future<bool> saveWiFiCredentials(String deviceId) async {
+  Future<bool> saveWiFiCredentials() async {
     if (_selectedSSID.isEmpty) {
       _error = 'Please select a WiFi network';
       notifyListeners();
@@ -182,15 +164,13 @@ class WiFiSetupProvider with ChangeNotifier {
 
     try {
       final response = await _wifiSetupService.saveWiFiCredentials(
-        deviceId: deviceId,
         ssid: _selectedSSID,
         password: _password,
-        dashboardUsername: _dashboardUsername,
-        dashboardPassword: _dashboardPassword,
       );
 
       if (response.success) {
         _currentStep = WiFiSetupStep.completed;
+        _password = ''; // don't keep the WiFi password in memory
         _isLoading = false;
         notifyListeners();
         return true;
@@ -208,7 +188,7 @@ class WiFiSetupProvider with ChangeNotifier {
       notifyListeners();
       return false;
     } catch (e) {
-      _error = 'Failed to save WiFi credentials: ${e.toString()}';
+      _error = 'Failed to save WiFi settings';
       _currentStep = WiFiSetupStep.wifiConfiguration;
       _isLoading = false;
       notifyListeners();

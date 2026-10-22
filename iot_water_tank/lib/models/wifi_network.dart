@@ -64,12 +64,14 @@ class WiFiNetwork extends Equatable {
 
   factory WiFiNetwork.fromJson(Map<String, dynamic> json) {
     // Handle both formats: device format (rssi, encryption) and app format (signal, auth)
-    final int signalValue = json['rssi'] as int? ?? json['signal'] as int? ?? -90;
+    final int signalValue = (json['rssi'] as num?)?.toInt() ?? (json['signal'] as num?)?.toInt() ?? -90;
 
     String authValue;
     if (json.containsKey('encryption')) {
       // Device format: encryption is an integer
-      authValue = _encryptionTypeToString(json['encryption'] as int? ?? 0);
+      authValue = json['encryption'] is num
+          ? _encryptionTypeToString((json['encryption'] as num).toInt())
+          : json['encryption']?.toString() ?? 'UNKNOWN';
     } else {
       // App format: auth is already a string
       authValue = json['auth'] as String? ?? 'UNKNOWN';
@@ -122,34 +124,54 @@ class WiFiSetupResponse extends Equatable {
   List<Object?> get props => [success, message];
 }
 
-/// Device status response
+/// Device status from GET /status.
+/// Old firmware: {status: "ready", deviceId}.
+/// New firmware: {deviceId, name, firmware, hasKey, apMode, online}.
 class DeviceStatusResponse extends Equatable {
   final String status;
   final String deviceId;
+  final String? name;
+  final String? firmware;
+  final bool hasKey;
+  final bool apMode;
+  final bool isNewFirmware;
 
   const DeviceStatusResponse({
     required this.status,
     required this.deviceId,
+    this.name,
+    this.firmware,
+    this.hasKey = true,
+    this.apMode = false,
+    this.isNewFirmware = false,
   });
 
-  bool get isReady => status.toLowerCase() == 'ready';
+  /// The device answered and can be set up
+  bool get isReady => isNewFirmware || status.toLowerCase() == 'ready';
 
   factory DeviceStatusResponse.fromJson(Map<String, dynamic> json) {
+    final isNew = json.containsKey('apMode') || json.containsKey('hasKey');
     return DeviceStatusResponse(
-      status: json['status'] as String? ?? '',
-      deviceId: json['deviceId'] as String? ?? '',
+      status: json['status']?.toString() ?? '',
+      deviceId: json['deviceId']?.toString() ?? '',
+      name: json['name'] as String?,
+      firmware: json['firmware']?.toString(),
+      hasKey: json['hasKey'] as bool? ?? true,
+      apMode: json['apMode'] as bool? ?? false,
+      isNewFirmware: isNew,
     );
   }
 
-  Map<String, dynamic> toJson() {
-    return {
-      'status': status,
-      'deviceId': deviceId,
-    };
-  }
+  Map<String, dynamic> toJson() => {
+        'status': status,
+        'deviceId': deviceId,
+        if (name != null) 'name': name,
+        'hasKey': hasKey,
+        'apMode': apMode,
+      };
 
   @override
-  List<Object?> get props => [status, deviceId];
+  List<Object?> get props => [status, deviceId, name, firmware, hasKey, apMode, isNewFirmware];
 }
 
 /// WiFi scan response from device

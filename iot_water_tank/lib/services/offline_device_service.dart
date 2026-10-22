@@ -1,753 +1,386 @@
 import 'dart:convert';
-import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/device.dart';
 import '../models/device_config_parameter.dart';
+import '../models/control_data.dart';
+import '../models/telemetry_data.dart';
 import '../utils/api_exception.dart';
 import '../config/app_config.dart';
-import 'api_client.dart';
-import 'offline_mode_service.dart';
-import 'timestamp_service.dart';
+import 'device_service.dart';
+import 'local_access_service.dart';
 import 'mdns_discovery_service.dart';
+import 'offline_mode_service.dart';
 
-/// Service for offline-capable device operations
-/// Tries local IP first, then falls back to server (unless in offline mode)
+/// Where a change was sent
+enum UpdateTarget { local, server, queued }
+
+/// Local device info from GET /device (token needed)
+class LocalDeviceInfo {
+  final bool hasKey;
+  final String? deviceId;
+  final String? hardwareId;
+  final String? firmware;
+
+  LocalDeviceInfo({required this.hasKey, this.deviceId, this.hardwareId, this.firmware});
+}
+
+/// Device data with LOCAL first, then the cloud API, plus an offline cache.
+///
+/// Local API (same shapes as the server): GET /<deviceId>/telemetry|control|config
+/// return {key: {value, lastModified, ...}}; POST /control and /config take
+/// {key: {value, lastModified}} (ms; the newer one wins).
 class OfflineDeviceService {
-  final ApiClient _apiClient;
-  final OfflineModeService _offlineModeService;
-  final TimestampService _timestampService;
-  final MdnsDiscoveryService _mdnsService;
-  Dio? _localDio;
+  final DeviceService _deviceService = DeviceService();
+  final OfflineModeService _offlineModeService = OfflineModeService();
+  final MdnsDiscoveryService _mdns = MdnsDiscoveryService();
+  final LocalAccessService _local = LocalAccessService();
 
-  // In-memory cache to avoid repeatedly reading from SharedPreferences
-  final Map<String, Map<String, DeviceConfigParameter>> _configCache = {};
-
-  OfflineDeviceService()
-      : _apiClient = ApiClient(),
-        _offlineModeService = OfflineModeService(),
-        _timestampService = TimestampService(),
-        _mdnsService = MdnsDiscoveryService();
+  static const String _queueKey = 'sync_queue_v2';
 
   Future<void> initialize() async {
-    await _apiClient.initialize();
+    await _deviceService.initialize();
     await _offlineModeService.initialize();
-
-    // Create a separate Dio instance for local connections
-    _localDio = Dio(BaseOptions(
-      connectTimeout: const Duration(seconds: 5),  // Faster timeout for mDNS failures
-      receiveTimeout: const Duration(seconds: 10),  // Longer for actual data transfer
-      sendTimeout: const Duration(seconds: 10),
-      validateStatus: (status) => status! < 500,
-      headers: {
-        'Connection': 'keep-alive',  // Reuse TCP connections for faster subsequent requests
-      },
-    ));
+    // Old queue format (whole objects, by deviceId only) cannot be replayed
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('sync_queue');
   }
 
-  /// Resolve address (hostname or IP)
-  /// If it's a .local hostname, tries to resolve via mDNS first
-  Future<String> _resolveAddress(String address) async {
-    // If already an IP address, return as-is
-    if (RegExp(r'^(\d{1,3}\.){3}\d{1,3}$').hasMatch(address)) {
-      return address;
-    }
-
-    // If it's a .local hostname, try mDNS discovery
-    if (address.endsWith('.local')) {
-      // Try to get discovered IP from cache first
-      final cachedIp = _mdnsService.getDiscoveredIp(address);
-      if (cachedIp != null) return cachedIp;
-
-      // Not in cache, try discovery (quick timeout)
-      final discoveredIp = await _mdnsService.discoverDevice(
-        address,
-        timeout: const Duration(seconds: 3),
-      );
-      if (discoveredIp != null) return discoveredIp;
-    }
-
-    // Return original address
-    return address;
+  /// Local IP to use for this device right now, or null to use the API
+  String? _localHost(Device device) {
+    if (!_mdns.shouldTryLocal(device.deviceId)) return null;
+    return _mdns.ipForDevice(device.deviceId) ?? device.effectiveLocalAddress;
   }
 
-  /// Extract data from response, handling both wrapped and raw formats
-  /// Wrapped format: {success: true, data: {telemetryData: {...}}}
-  /// Raw format: {waterLevel: 74, currInflow: 0, ...}
-  Map<String, dynamic> _extractData(dynamic responseData, String dataKey) {
-    if (responseData is! Map) return <String, dynamic>{};
+  /// Is this device being reached locally?
+  bool isUsingLocal(Device device) => _localHost(device) != null;
 
-    final data = responseData as Map;
+  // ---------------------------------------------------------------------------
+  // Reading
+  // ---------------------------------------------------------------------------
 
-    // Check for wrapped format: {success: true, data: {[dataKey]: {...}}}
-    if (data.containsKey('success') && data.containsKey('data')) {
-      final innerData = data['data'];
-      if (innerData is Map && innerData.containsKey(dataKey)) {
-        final extracted = innerData[dataKey];
-        if (extracted is Map) {
-          return Map<String, dynamic>.from(extracted);
-        }
+  /// Fresh data for a device: LOCAL, else server, else cache
+  Future<Device> getDeviceLiveData(Device device) async {
+    final isOffline = await _offlineModeService.isOfflineModeEnabled();
+    final host = _localHost(device);
+
+    if (host != null) {
+      try {
+        final fresh = await _getFromLocal(device, host);
+        _mdns.recordLocalSuccess(device.deviceId);
+        await _cacheDeviceData(fresh);
+        return fresh;
+      } on ApiException catch (e) {
+        if (e.statusCode == 401) rethrow; // needs pairing, tell the user
+        _mdns.recordLocalFailure(device.deviceId);
+      } catch (_) {
+        _mdns.recordLocalFailure(device.deviceId);
       }
     }
 
-    // Raw format: just return the data as-is (excluding 'timestamp' metadata)
-    final result = Map<String, dynamic>.from(data);
-    // Remove metadata fields that shouldn't be treated as data
+    if (!isOffline) {
+      try {
+        final fresh = await _deviceService.getDevice(device.id);
+        _mdns.setDeviceIp(fresh.deviceId, fresh.localIp);
+        await _cacheDeviceData(fresh);
+        return fresh;
+      } on ApiException catch (e) {
+        if (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404) rethrow;
+      }
+    }
+
+    final cached = await getCachedDevice(device.deviceId);
+    if (cached != null) return cached.copyWith(online: false);
+    throw ApiException(message: 'Device not reachable and no saved data available');
+  }
+
+  Future<Device> _getFromLocal(Device device, String host) async {
+    final id = device.deviceId;
+    final results = await Future.wait([
+      _local.request(host, id, 'GET', 'telemetry'),
+      _local.request(host, id, 'GET', 'control'),
+      _local.request(host, id, 'GET', 'config'),
+    ]);
+    for (final r in results) {
+      if (r.statusCode != 200) {
+        throw ApiException(message: 'Device returned ${r.statusCode}', statusCode: r.statusCode);
+      }
+    }
+
+    final telemetryJson = _extract(results[0].data, 'telemetryData');
+    final controlJson = _extract(results[1].data, 'controlData');
+    final configJson = _extract(results[2].data, 'deviceConfig');
+
+    // Parse with the same rules as server data, keep name/project/etc.
+    final parsed = Device.fromJson({
+      'id': device.id,
+      'deviceId': id,
+      'name': device.name,
+      'telemetryData': telemetryJson,
+      'controlData': controlJson,
+      'deviceConfig': configJson,
+    });
+
+    return device.copyWith(
+      telemetryData: _mergeLabels(parsed.telemetryData, device.telemetryData),
+      controlData: _mergeControlLabels(parsed.controlData, device.controlData),
+      deviceConfig: _mergeConfigLabels(parsed.deviceConfig, device.deviceConfig),
+      localIp: host,
+      online: true,
+    );
+  }
+
+  /// Device data may be raw {key:{...}} or wrapped {success, data:{[key]:{...}}}
+  Map<String, dynamic> _extract(dynamic body, String dataKey) {
+    if (body is! Map) return {};
+    if (body['data'] is Map && (body['data'] as Map)[dataKey] is Map) {
+      return Map<String, dynamic>.from((body['data'] as Map)[dataKey] as Map);
+    }
+    if (body[dataKey] is Map) return Map<String, dynamic>.from(body[dataKey] as Map);
+    final result = Map<String, dynamic>.from(body);
     result.remove('timestamp');
     result.remove('success');
     result.remove('message');
     return result;
   }
 
-  /// Get full device data including config (use for settings)
-  /// Uses smart reachability: only tries local if device was previously reachable
-  /// Respects forced connection modes (FORCE_LOCAL, FORCE_API, AUTO)
-  Future<Device> getDevice(String deviceId, {String? localIp}) async {
-    final isOffline = await _offlineModeService.isOfflineModeEnabled();
-
-    // Check if should try local (respects forced mode and reachability)
-    final shouldTryLocal = _mdnsService.shouldTryLocal(deviceId);
-
-    // Only try local connection if mode allows it
-    if (localIp != null && localIp.isNotEmpty && shouldTryLocal) {
-      try {
-        final localDevice = await _getDeviceFromLocal(deviceId, localIp);
-        _mdnsService.recordLocalSuccess(deviceId);
-        await _cacheDeviceData(deviceId, localDevice);
-        await _cacheDeviceConfig(deviceId, localDevice.deviceConfig);
-        return localDevice;
-      } catch (e) {
-        _mdnsService.recordLocalFailure(deviceId);
-        if (isOffline) {
-          final cachedDevice = await _getCachedDeviceData(deviceId);
-          if (cachedDevice != null) return cachedDevice;
-          throw ApiException(message: 'Device not reachable and no cached data available');
-        }
-      }
-    }
-
-    // Fall back to server (only if not in offline mode)
-    if (!isOffline) {
-      try {
-        final response = await _apiClient.get('/api/devices/$deviceId');
-        final device = Device.fromJson(response.data);
-
-        // Cache the full data locally
-        await _cacheDeviceData(deviceId, device);
-        await _cacheDeviceConfig(deviceId, device.deviceConfig);
-
-        return device;
-      } catch (e) {
-        // Try to return cached data if available
-        final cachedDevice = await _getCachedDeviceData(deviceId);
-        if (cachedDevice != null) {
-          AppConfig.offlineLog('Using cached full device data (server failed)');
-          return cachedDevice;
-        }
-
-        throw ApiException(message: 'Failed to fetch device data');
-      }
-    } else {
-      // Offline mode with no local IP - use cached data only
-      final cachedDevice = await _getCachedDeviceData(deviceId);
-      if (cachedDevice != null) {
-        AppConfig.offlineLog('Offline mode: Using cached full device data');
-        return cachedDevice;
-      }
-      throw ApiException(message: 'No device data available in offline mode');
-    }
-  }
-
-  /// Get device live data (telemetry + control only, use cached config)
-  /// This is more efficient for regular dashboard updates
-  /// Uses smart reachability: only tries local if device was previously reachable
-  /// Respects forced connection modes (FORCE_LOCAL, FORCE_API, AUTO)
-  Future<Device> getDeviceLiveData(String deviceId, {String? localIp}) async {
-    final isOffline = await _offlineModeService.isOfflineModeEnabled();
-
-    // Check if should try local (respects forced mode and reachability)
-    final shouldTryLocal = _mdnsService.shouldTryLocal(deviceId);
-
-    // Only try local connection if mode allows it
-    if (localIp != null && localIp.isNotEmpty && shouldTryLocal) {
-      try {
-        final localDevice = await _getDeviceFromLocal(deviceId, localIp);
-        _mdnsService.recordLocalSuccess(deviceId);
-        await _cacheDeviceData(deviceId, localDevice);
-        await _cacheDeviceConfig(deviceId, localDevice.deviceConfig);
-        return localDevice;
-      } catch (e) {
-        _mdnsService.recordLocalFailure(deviceId);
-        if (isOffline) {
-          final cachedDevice = await _getCachedDeviceData(deviceId);
-          if (cachedDevice != null) return cachedDevice;
-          throw ApiException(message: 'Device not reachable and no cached data available');
-        }
-      }
-    }
-
-    // Fall back to server (only if not in offline mode)
-    if (!isOffline) {
-      try {
-        final device = await _getDeviceFromServer(deviceId);
-        await _cacheDeviceData(deviceId, device);
-        await _cacheDeviceConfig(deviceId, device.deviceConfig);
-        return device;
-      } catch (e) {
-        final cachedDevice = await _getCachedDeviceData(deviceId);
-        if (cachedDevice != null) return cachedDevice;
-        throw ApiException(message: 'Failed to fetch device data');
-      }
-    } else {
-      final cachedDevice = await _getCachedDeviceData(deviceId);
-      if (cachedDevice != null) return cachedDevice;
-      throw ApiException(message: 'No device data available in offline mode');
-    }
-  }
-
-  /// Get device from local IP
-  Future<Device> _getDeviceFromLocal(String deviceId, String localIp) async {
-    if (_localDio == null) throw Exception('Service not initialized');
-
-    // Resolve address (mDNS if needed)
-    final resolvedIp = await _resolveAddress(localIp);
-
-    // Fetch telemetry, control, and config data from device's local endpoints
-    // deviceId should be the FULL device identifier (e.g., wt001-DEV-02-690e6a9d092433c0acfb9178)
-    final telemetryUrl = 'http://$resolvedIp/$deviceId/telemetry';
-    final controlUrl = 'http://$resolvedIp/$deviceId/control';
-    final configUrl = 'http://$resolvedIp/$deviceId/config';
-
-    try {
-      // Log webserver requests
-      AppConfig.offlineLog('[WEBSERVER] >> GET /$deviceId/telemetry');
-      AppConfig.offlineLog('[WEBSERVER] >> GET /$deviceId/control');
-      AppConfig.offlineLog('[WEBSERVER] >> GET /$deviceId/config');
-
-      // Fetch all three endpoints IN PARALLEL for faster response
-      final results = await Future.wait([
-        _localDio!.get(telemetryUrl),
-        _localDio!.get(controlUrl),
-        _localDio!.get(configUrl),
-      ]);
-
-      final telemetryResponse = results[0];
-      final controlResponse = results[1];
-      final configResponse = results[2];
-
-      // Log webserver responses
-      AppConfig.offlineLog('[WEBSERVER] << Telemetry: ${telemetryResponse.data}');
-      AppConfig.offlineLog('[WEBSERVER] << Control: ${controlResponse.data}');
-      AppConfig.offlineLog('[WEBSERVER] << Config: ${configResponse.data}');
-
-
-      if (telemetryResponse.statusCode == 200 &&
-          controlResponse.statusCode == 200 &&
-          configResponse.statusCode == 200) {
-        // Merge telemetry, control, and config data into a device object
-        // Handle both wrapped format {success: true, data: {...}} and raw format
-        final telemetryData = _extractData(telemetryResponse.data, 'telemetryData');
-        final controlData = _extractData(controlResponse.data, 'controlData');
-        final configData = _extractData(configResponse.data, 'deviceConfig');
-
-        final deviceData = <String, dynamic>{
-          'id': deviceId,
-          'name': deviceId, // Will be overridden by cached data if available
-          'deviceId': deviceId,
-          'projectId': AppConfig.projectId,
-          'isActive': true,
-          'telemetryData': telemetryData,
-          'controlData': controlData,
-          'deviceConfig': configData,
-          'localIp': localIp, // Preserve local IP for future requests
-        };
-
-        try {
-          return Device.fromJson(deviceData);
-        } catch (e) {
-          AppConfig.errorLog('Device.fromJson failed', error: e);
-          rethrow;
-        }
-      } else {
-        throw ApiException(
-          message: 'Local device returned status: telemetry=${telemetryResponse.statusCode}, control=${controlResponse.statusCode}, config=${configResponse.statusCode}',
-        );
-      }
-    } catch (e) {
-      // Check if this is an mDNS hostname resolution failure
-      if (localIp.endsWith('.local') && e.toString().contains('Failed host lookup')) {
-        AppConfig.errorLog(
-          'mDNS hostname resolution failed. Android has limited mDNS support. '
-          'Please set the device IP address manually in device settings.',
-          error: e,
-        );
-        throw ApiException(
-          message: 'Cannot resolve $localIp. Android requires manual IP address. '
-                  'Go to device settings and set the IP address (e.g., 192.168.1.100)',
-        );
-      }
-      AppConfig.errorLog('Failed to fetch from local device', error: e);
-      rethrow;
-    }
-  }
-
-  /// Get device from server using simplified endpoints
-  /// This uses the new /api/device/* endpoints with minimal payload
-  Future<Device> _getDeviceFromServer(String deviceId) async {
-    try {
-      // Fetch config, control, and telemetry in parallel using simplified endpoints
-      final results = await Future.wait([
-        _apiClient.get(
-          '${AppConfig.deviceConfigEndpoint}?deviceId=$deviceId&fields=value,options',
+  // The device may send only values; keep labels/units known from the server
+  Map<String, TelemetryData> _mergeLabels(Map<String, TelemetryData> fresh, Map<String, TelemetryData> known) {
+    return fresh.map((k, v) {
+      final old = known[k];
+      return MapEntry(
+        k,
+        TelemetryData(
+          key: k,
+          type: v.type,
+          value: v.value,
+          label: v.label ?? old?.label,
+          unit: v.unit ?? old?.unit,
+          timestamp: v.timestamp,
         ),
-        _apiClient.get(
-          '${AppConfig.deviceControlEndpoint}?deviceId=$deviceId&fields=value',
+      );
+    });
+  }
+
+  Map<String, ControlData> _mergeControlLabels(Map<String, ControlData> fresh, Map<String, ControlData> known) {
+    return fresh.map((k, v) {
+      final old = known[k];
+      if (old == null) return MapEntry(k, v);
+      return MapEntry(
+        k,
+        v.copyWith(
+          label: v.label == k ? old.label : v.label,
+          type: old.type,
+          options: v.options ?? old.options,
+          unit: v.unit ?? old.unit,
         ),
-        _apiClient.get(
-          '${AppConfig.deviceTelemetryEndpoint}?deviceId=$deviceId&fields=value',
+      );
+    });
+  }
+
+  Map<String, DeviceConfigParameter> _mergeConfigLabels(
+      Map<String, DeviceConfigParameter> fresh, Map<String, DeviceConfigParameter> known) {
+    return fresh.map((k, v) {
+      final old = known[k];
+      if (old == null) return MapEntry(k, v);
+      return MapEntry(
+        k,
+        v.copyWith(
+          label: v.label == k ? old.label : v.label,
+          type: old.type,
+          options: v.options ?? old.options,
+          description: v.description ?? old.description,
         ),
-      ]);
-
-      final configResponse = results[0];
-      final controlResponse = results[1];
-      final telemetryResponse = results[2];
-
-      if (configResponse.statusCode == 200 &&
-          controlResponse.statusCode == 200 &&
-          telemetryResponse.statusCode == 200) {
-        // Extract data from {success: true, data: {...}} wrapper
-        final configWrapper = configResponse.data as Map<String, dynamic>;
-        final controlWrapper = controlResponse.data as Map<String, dynamic>;
-        final telemetryWrapper = telemetryResponse.data as Map<String, dynamic>;
-
-        final configDataObj = configWrapper['data'] as Map<String, dynamic>;
-        final controlDataObj = controlWrapper['data'] as Map<String, dynamic>;
-        final telemetryDataObj = telemetryWrapper['data'] as Map<String, dynamic>;
-
-        // Extract simplified data (value, options only)
-        final configData = configDataObj['deviceConfig'] as Map<String, dynamic>? ?? {};
-        final controlData = controlDataObj['controlData'] as Map<String, dynamic>? ?? {};
-        final telemetryData = telemetryDataObj['telemetryData'] as Map<String, dynamic>? ?? {};
-
-        // Get device metadata from one of the responses
-        final deviceName = configDataObj['name'] as String? ?? deviceId;
-        final isOnline = telemetryDataObj['isOnline'] as bool? ?? false;
-
-        final deviceData = <String, dynamic>{
-          'id': deviceId,
-          'name': deviceName,
-          'deviceId': deviceId,
-          'projectId': AppConfig.projectId,
-          'isActive': isOnline,
-          'telemetryData': telemetryData,
-          'controlData': controlData,
-          'deviceConfig': configData,
-        };
-
-        return Device.fromJson(deviceData);
-      } else {
-        throw ApiException(
-          message: 'Server returned status: config=${configResponse.statusCode}, control=${controlResponse.statusCode}, telemetry=${telemetryResponse.statusCode}',
-        );
-      }
-    } catch (e) {
-      AppConfig.errorLog('Failed to fetch from server simplified endpoints', error: e);
-      rethrow;
-    }
+      );
+    });
   }
 
-  /// Update control data with offline support
-  /// Uses smart reachability: only tries local if device was previously reachable
-  /// Respects forced connection modes (FORCE_LOCAL, FORCE_API, AUTO)
-  Future<bool> updateControl(
-    String deviceId,
-    String key,
-    dynamic value,
-    String type, {
-    String? localIp,
-  }) async {
-    // Get current timestamp for app commands
-    // Use current time (NOT 0!) so local updates win during merge
-    final timestamp = await _timestampService.getCurrentTimestamp(deviceId, localIp: localIp);
-    final isOffline = await _offlineModeService.isOfflineModeEnabled();
-
-    // Check if should try local (respects forced mode and reachability)
-    final shouldTryLocal = _mdnsService.shouldTryLocal(deviceId);
-
-    // Only try local connection if mode allows it
-    if (localIp != null && localIp.isNotEmpty && shouldTryLocal) {
-      try {
-        await _updateControlLocal(deviceId, key, value, type, timestamp, localIp);
-        _mdnsService.recordLocalSuccess(deviceId);
-        return true;
-      } catch (e) {
-        _mdnsService.recordLocalFailure(deviceId);
-        if (isOffline) {
-          await _queueControlUpdate(deviceId, key, value, type, timestamp);
-          return true;
-        }
-      }
-    }
-
-    // Try server (only if not in offline mode)
-    if (!isOffline) {
-      try {
-        await _apiClient.post(
-          '${AppConfig.deviceControlEndpoint}?deviceId=$deviceId',
-          data: {key: {'value': value}},
-        );
-        await _removeFromQueue(deviceId, key);
-        return true;
-      } catch (e) {
-        await _queueControlUpdate(deviceId, key, value, type, timestamp);
-        return true;
-      }
-    } else {
-      await _queueControlUpdate(deviceId, key, value, type, timestamp);
-      return true;
-    }
-  }
-
-  /// Update control on local device
-  Future<void> _updateControlLocal(
-    String deviceId,
-    String key,
-    dynamic value,
-    String type,
-    int timestamp,
-    String localIp,
-  ) async {
-    if (_localDio == null) throw Exception('Service not initialized');
-
-    // Resolve address (mDNS if needed)
-    final resolvedIp = await _resolveAddress(localIp);
-
-    // Use device's local endpoint: POST /{deviceId}/control
-    final url = 'http://$resolvedIp/$deviceId/control';
-    final data = {
-      key: {
-        'type': type,
-        'value': value,
-        'lastModified': timestamp,
-      }
-    };
-
-    AppConfig.offlineLog('[WEBSERVER] >> POST /$deviceId/control');
-    AppConfig.offlineLog('[WEBSERVER] >> Body: $data');
-
-    final response = await _localDio!.post(url, data: data);
-
-    AppConfig.offlineLog('[WEBSERVER] << ${response.statusCode}: ${response.data}');
-
-    if (response.statusCode != 200) {
-      throw ApiException(message: 'Local control update failed with status ${response.statusCode}');
-    }
-  }
-
-  /// Check device status via local endpoint
-  Future<Map<String, dynamic>> checkDeviceStatus(String localIp, String deviceId) async {
-    if (_localDio == null) throw Exception('Service not initialized');
-
-    // Resolve address (mDNS if needed)
-    final resolvedIp = await _resolveAddress(localIp);
-
-    final url = 'http://$resolvedIp/$deviceId/status';
-
+  /// GET /device: activation state ({hasKey, deviceId, hardwareId, firmware})
+  Future<LocalDeviceInfo?> getLocalDeviceInfo(String host, {String? deviceId}) async {
     try {
-      final response = await _localDio!.get(url);
-      if (response.statusCode == 200 && response.data is Map) {
-        return Map<String, dynamic>.from(response.data as Map);
+      final r = await _local.request(host, deviceId, 'GET', 'device');
+      final data = r.data;
+      if (r.statusCode == 200 && data is Map) {
+        return LocalDeviceInfo(
+          hasKey: data['hasKey'] == true,
+          deviceId: data['deviceId'] as String?,
+          hardwareId: data['hardwareId']?.toString(),
+          firmware: data['firmware']?.toString(),
+        );
       }
-      throw ApiException(message: 'Invalid status response from device');
-    } catch (e) {
-      rethrow;
-    }
-  }
-
-  /// Update device configuration with offline support
-  /// Uses smart reachability: only tries local if device was previously reachable
-  /// Respects forced connection modes (FORCE_LOCAL, FORCE_API, AUTO)
-  Future<bool> updateDeviceConfig(
-    String deviceId,
-    Map<String, DeviceConfigParameter> deviceConfig, {
-    String? localIp,
-  }) async {
-    final isOffline = await _offlineModeService.isOfflineModeEnabled();
-
-    // Check if should try local (respects forced mode and reachability)
-    final shouldTryLocal = _mdnsService.shouldTryLocal(deviceId);
-
-    // Only try local connection if mode allows it
-    if (localIp != null && localIp.isNotEmpty && shouldTryLocal) {
-      try {
-        await _updateConfigLocal(deviceId, deviceConfig, localIp);
-        _mdnsService.recordLocalSuccess(deviceId);
-        await _cacheDeviceConfig(deviceId, deviceConfig);
-        return true;
-      } catch (e) {
-        _mdnsService.recordLocalFailure(deviceId);
-        if (isOffline) {
-          throw ApiException(message: 'Device not reachable for config update');
-        }
-      }
-    }
-
-    // Try server (only if not in offline mode)
-    if (!isOffline) {
-      try {
-        // Use DeviceService for server update
-        throw ApiException(message: 'Use DeviceService.updateDeviceConfig for server updates');
-      } catch (e) {
-        throw ApiException(message: 'Failed to update device config');
-      }
-    } else {
-      // Offline mode with no local IP
-      throw ApiException(message: 'Cannot update config in offline mode without local IP');
-    }
-  }
-
-  /// Update config on local device
-  Future<void> _updateConfigLocal(
-    String deviceId,
-    Map<String, DeviceConfigParameter> deviceConfig,
-    String localIp,
-  ) async {
-    if (_localDio == null) throw Exception('Service not initialized');
-
-    // Resolve address (mDNS if needed)
-    final resolvedIp = await _resolveAddress(localIp);
-
-    // Use device's local endpoint: POST /{deviceId}/config
-    final url = 'http://$resolvedIp/$deviceId/config';
-
-    // Get current timestamp for app commands
-    // Use current time (NOT 0!) so local updates win during merge
-    final timestamp = await _timestampService.getCurrentTimestamp(deviceId, localIp: localIp);
-
-    // Convert config to JSON format expected by device
-    final configData = deviceConfig.map(
-      (key, value) => MapEntry(key, {
-        'value': value.value,
-        'lastModified': timestamp,  // Use current time so local updates win
-      }),
-    );
-
-    final response = await _localDio!.post(url, data: configData);
-
-    if (response.statusCode != 200) {
-      throw ApiException(message: 'Local config update failed with status ${response.statusCode}');
-    }
-  }
-
-  /// Cache device data locally
-  Future<void> _cacheDeviceData(String deviceId, Device device) async {
-    final prefs = await SharedPreferences.getInstance();
-    final cacheKey = 'device_cache_$deviceId';
-    final jsonString = jsonEncode(device.toJson());
-    await prefs.setString(cacheKey, jsonString);
-    await prefs.setInt('${cacheKey}_timestamp', DateTime.now().millisecondsSinceEpoch);
-  }
-
-  /// Get cached device data
-  Future<Device?> _getCachedDeviceData(String deviceId) async {
-    final prefs = await SharedPreferences.getInstance();
-    final cacheKey = 'device_cache_$deviceId';
-    final jsonString = prefs.getString(cacheKey);
-
-    if (jsonString != null) {
-      try {
-        final json = jsonDecode(jsonString);
-        return Device.fromJson(json);
-      } catch (e) {
-        AppConfig.errorLog('Error parsing cached device data', error: e);
-        return null;
-      }
-    }
-
+    } catch (_) {}
     return null;
   }
 
-  /// Cache device config separately (for use with live data updates)
-  Future<void> _cacheDeviceConfig(String deviceId, Map<String, DeviceConfigParameter> config) async {
-    // Store in memory cache
-    _configCache[deviceId] = config;
+  // ---------------------------------------------------------------------------
+  // Writing
+  // ---------------------------------------------------------------------------
 
-    // Store in SharedPreferences
-    final prefs = await SharedPreferences.getInstance();
-    final cacheKey = 'device_config_$deviceId';
-    final configJson = config.map((key, value) => MapEntry(key, value.toJson()));
-    final jsonString = jsonEncode(configJson);
-    await prefs.setString(cacheKey, jsonString);
-  }
+  /// Change one control: LOCAL, else PATCH server, else queue for later
+  Future<UpdateTarget> updateControl(Device device, String key, dynamic value) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final host = _localHost(device);
 
-  /// Get cached device config
-  Future<Map<String, DeviceConfigParameter>?> _getCachedDeviceConfig(String deviceId) async {
-    // Check in-memory cache first
-    if (_configCache.containsKey(deviceId)) {
-      return _configCache[deviceId];
-    }
-
-    // Not in memory, read from SharedPreferences
-    final prefs = await SharedPreferences.getInstance();
-    final cacheKey = 'device_config_$deviceId';
-    final jsonString = prefs.getString(cacheKey);
-
-    if (jsonString != null) {
+    if (host != null) {
       try {
-        final json = jsonDecode(jsonString) as Map<String, dynamic>;
-        final Map<String, DeviceConfigParameter> config = {};
-        json.forEach((key, value) {
-          if (value is Map<String, dynamic>) {
-            config[key] = DeviceConfigParameter.fromJson(key, value);
-          }
+        final r = await _local.request(host, device.deviceId, 'POST', 'control', data: {
+          key: {'value': value, 'lastModified': now},
         });
-        // Store in memory cache for next time
-        _configCache[deviceId] = config;
-        return config;
-      } catch (e) {
-        AppConfig.errorLog('Error parsing cached device config', error: e);
-        return null;
-      }
-    }
-
-    return null;
-  }
-
-  /// Queue control update for later sync
-  Future<void> _queueControlUpdate(
-    String deviceId,
-    String key,
-    dynamic value,
-    String type,
-    int timestamp,
-  ) async {
-    final prefs = await SharedPreferences.getInstance();
-    final queueKey = 'sync_queue';
-
-    // Get existing queue
-    final queueJson = prefs.getString(queueKey);
-    List<Map<String, dynamic>> queue = [];
-
-    if (queueJson != null) {
-      queue = List<Map<String, dynamic>>.from(jsonDecode(queueJson));
-    }
-
-    // Add new item or update existing
-    final existingIndex = queue.indexWhere(
-      (item) => item['deviceId'] == deviceId && item['key'] == key,
-    );
-
-    final updateData = {
-      'deviceId': deviceId,
-      'key': key,
-      'value': value,
-      'type': type,
-      'timestamp': timestamp,
-    };
-
-    if (existingIndex >= 0) {
-      // Update existing entry if timestamp is newer
-      if (timestamp > (queue[existingIndex]['timestamp'] as int)) {
-        queue[existingIndex] = updateData;
-      }
-    } else {
-      queue.add(updateData);
-    }
-
-    // Save queue
-    await prefs.setString(queueKey, jsonEncode(queue));
-  }
-
-  /// Remove item from sync queue
-  Future<void> _removeFromQueue(String deviceId, String key) async {
-    final prefs = await SharedPreferences.getInstance();
-    final queueKey = 'sync_queue';
-
-    final queueJson = prefs.getString(queueKey);
-    if (queueJson != null) {
-      List<Map<String, dynamic>> queue = List<Map<String, dynamic>>.from(jsonDecode(queueJson));
-      queue.removeWhere((item) => item['deviceId'] == deviceId && item['key'] == key);
-      await prefs.setString(queueKey, jsonEncode(queue));
-    }
-  }
-
-  /// Sync pending changes to server
-  Future<SyncResult> syncPendingChanges() async {
-    final prefs = await SharedPreferences.getInstance();
-    final queueKey = 'sync_queue';
-    final queueJson = prefs.getString(queueKey);
-
-    if (queueJson == null) {
-      return SyncResult(synced: 0, failed: 0);
-    }
-
-    List<Map<String, dynamic>> queue = List<Map<String, dynamic>>.from(jsonDecode(queueJson));
-
-    int synced = 0;
-    int failed = 0;
-    List<Map<String, dynamic>> failedItems = [];
-
-    for (final item in queue) {
-      try {
-        // Fetch current server data to compare timestamps
-        final serverDevice = await _apiClient.get('/api/devices/${item['deviceId']}');
-        final serverControlData = serverDevice.data['controlData'] ?? {};
-        final serverControl = serverControlData[item['key']];
-
-        int? serverTimestamp = serverControl?['lastModified'];
-        int localTimestamp = item['timestamp'] as int;
-
-        // Only sync if local change is newer (last-write-wins)
-        if (serverTimestamp == null || localTimestamp > serverTimestamp) {
-          await _apiClient.patch('/api/devices/${item['deviceId']}', data: {
-            'controlData': {
-              item['key']: {
-                'type': item['type'],
-                'value': item['value'],
-                'lastModified': localTimestamp,
-              }
-            }
-          });
-
-          synced++;
-        } else {
-          synced++;
+        if (r.statusCode == 200) {
+          _mdns.recordLocalSuccess(device.deviceId);
+          return UpdateTarget.local;
         }
-      } catch (e) {
-        failed++;
-        failedItems.add(item);
+      } on ApiException catch (e) {
+        if (e.statusCode == 401) rethrow;
+      } catch (_) {}
+      _mdns.recordLocalFailure(device.deviceId);
+    }
+
+    if (!await _offlineModeService.isOfflineModeEnabled()) {
+      try {
+        await _deviceService.patchDevice(device.id, controlValues: {key: value});
+        return UpdateTarget.server;
+      } on ApiException catch (e) {
+        // Rejected by the server: report it, don't queue it
+        if (e.statusCode != null && e.statusCode! > 0) rethrow;
       }
     }
 
-    // Update queue with only failed items
-    await prefs.setString(queueKey, jsonEncode(failedItems));
-
-    return SyncResult(synced: synced, failed: failed);
+    await _queue(device, 'controlData', key, value, now);
+    return UpdateTarget.queued;
   }
 
-  /// Get sync queue status
-  Future<int> getPendingChangesCount() async {
+  /// Change config fields: LOCAL, else PATCH server (changed fields only)
+  Future<UpdateTarget> updateConfig(Device device, Map<String, dynamic> changedValues) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final host = _localHost(device);
+
+    if (host != null) {
+      try {
+        final r = await _local.request(host, device.deviceId, 'POST', 'config',
+            data: changedValues.map((k, v) => MapEntry(k, {'value': v, 'lastModified': now})));
+        if (r.statusCode == 200) {
+          _mdns.recordLocalSuccess(device.deviceId);
+          return UpdateTarget.local;
+        }
+      } on ApiException catch (e) {
+        if (e.statusCode == 401) rethrow;
+      } catch (_) {}
+      _mdns.recordLocalFailure(device.deviceId);
+    }
+
+    if (await _offlineModeService.isOfflineModeEnabled()) {
+      throw ApiException(message: 'Device not reachable on this network');
+    }
+    await _deviceService.patchDevice(device.id, configValues: changedValues);
+    return UpdateTarget.server;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Offline queue (replayed with PATCH, changed fields only)
+  // ---------------------------------------------------------------------------
+
+  Future<List<Map<String, dynamic>>> _readQueue() async {
     final prefs = await SharedPreferences.getInstance();
-    final queueJson = prefs.getString('sync_queue');
+    final json = prefs.getString(_queueKey);
+    if (json == null) return [];
+    try {
+      return List<Map<String, dynamic>>.from(jsonDecode(json) as List);
+    } catch (_) {
+      return [];
+    }
+  }
 
-    if (queueJson == null) return 0;
+  Future<void> _writeQueue(List<Map<String, dynamic>> queue) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_queueKey, jsonEncode(queue));
+  }
 
-    List<Map<String, dynamic>> queue = List<Map<String, dynamic>>.from(jsonDecode(queueJson));
-    return queue.length;
+  Future<void> _queue(Device device, String section, String key, dynamic value, int ts) async {
+    final queue = await _readQueue();
+    queue.removeWhere((i) => i['id'] == device.id && i['section'] == section && i['key'] == key);
+    queue.add({'id': device.id, 'section': section, 'key': key, 'value': value, 'ts': ts});
+    await _writeQueue(queue);
+  }
+
+  /// Send queued changes. Per device: one GET to compare times, then one
+  /// PATCH with only the fields that are newer here than on the server.
+  /// A 401 stops the sync and keeps the queue (the user must sign in again).
+  Future<SyncResult> syncPendingChanges() async {
+    final queue = await _readQueue();
+    if (queue.isEmpty) return SyncResult(synced: 0, failed: 0);
+
+    final byDevice = <String, List<Map<String, dynamic>>>{};
+    for (final item in queue) {
+      byDevice.putIfAbsent(item['id'] as String, () => []).add(item);
+    }
+
+    var synced = 0;
+    final remaining = <Map<String, dynamic>>[];
+    var stop = false;
+
+    for (final entry in byDevice.entries) {
+      if (stop) {
+        remaining.addAll(entry.value);
+        continue;
+      }
+      try {
+        final server = await _deviceService.getDevice(entry.key);
+        final control = <String, dynamic>{};
+        final config = <String, dynamic>{};
+        for (final item in entry.value) {
+          final key = item['key'] as String;
+          final ts = item['ts'] as int;
+          final serverTs = item['section'] == 'controlData'
+              ? server.controlData[key]?.lastModified
+              : server.deviceConfig[key]?.lastModified;
+          if (serverTs != null && serverTs >= ts) continue; // server is newer
+          (item['section'] == 'controlData' ? control : config)[key] = item['value'];
+        }
+        if (control.isNotEmpty || config.isNotEmpty) {
+          await _deviceService.patchDevice(entry.key, controlValues: control, configValues: config);
+        }
+        synced += entry.value.length;
+      } on ApiException catch (e) {
+        if (e.statusCode == 401) stop = true;
+        // 403/404: the change can never be applied, drop it
+        if (e.statusCode != 403 && e.statusCode != 404) remaining.addAll(entry.value);
+      } catch (_) {
+        remaining.addAll(entry.value);
+      }
+    }
+
+    await _writeQueue(remaining);
+    return SyncResult(synced: synced, failed: remaining.length, needsLogin: stop);
+  }
+
+  Future<int> getPendingChangesCount() async => (await _readQueue()).length;
+
+  // ---------------------------------------------------------------------------
+  // Cache
+  // ---------------------------------------------------------------------------
+
+  Future<void> _cacheDeviceData(Device device) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('device_cache_${device.deviceId}', jsonEncode(device.toJson()));
+  }
+
+  Future<Device?> getCachedDevice(String deviceId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final json = prefs.getString('device_cache_$deviceId');
+    if (json == null) return null;
+    try {
+      return Device.fromJson(jsonDecode(json) as Map<String, dynamic>);
+    } catch (e) {
+      AppConfig.errorLog('Error parsing cached device data', error: e);
+      return null;
+    }
   }
 
   /// Clear all cached data and pending changes
   Future<void> clearAllCache() async {
-    // Clear in-memory cache
-    _configCache.clear();
-
-    // Clear SharedPreferences cache
     final prefs = await SharedPreferences.getInstance();
-    final keys = prefs.getKeys();
-
-    for (final key in keys) {
-      if (key.startsWith('device_cache_') ||
-          key.startsWith('device_config_') ||
-          key == 'sync_queue') {
+    for (final key in prefs.getKeys().toList()) {
+      if (key.startsWith('device_cache_') || key.startsWith('device_config_') || key == _queueKey) {
         await prefs.remove(key);
       }
     }
@@ -755,105 +388,9 @@ class OfflineDeviceService {
 
   /// Clear cache for a specific device
   Future<void> clearDeviceCache(String deviceId) async {
-    // Clear in-memory cache
-    _configCache.remove(deviceId);
-
-    // Clear SharedPreferences cache
     final prefs = await SharedPreferences.getInstance();
-    final deviceCacheKey = 'device_cache_$deviceId';
-    final configCacheKey = 'device_config_$deviceId';
-
-    await prefs.remove(deviceCacheKey);
-    await prefs.remove(configCacheKey);
-    await prefs.remove('${deviceCacheKey}_timestamp');
-  }
-
-  // =========================================================================
-  // TIMESTAMP SYNC METHODS
-  // =========================================================================
-
-  /// Check device timestamp and sync if needed
-  /// Returns true if sync was performed, false if timestamp was already accurate
-  Future<bool> checkAndSyncDeviceTime(String deviceId, String localIp) async {
-    if (_localDio == null) throw Exception('Service not initialized');
-
-    // Resolve address (mDNS if needed)
-    final resolvedIp = await _resolveAddress(localIp);
-
-    try {
-      // Get device timestamp info
-      final url = 'http://$resolvedIp/$deviceId/timestamp';
-      final response = await _localDio!.get(url);
-
-      if (response.statusCode != 200) return false;
-
-      final data = response.data as Map<String, dynamic>;
-      final deviceTimestamp = data['timestamp'] as int? ?? 0;
-      final isSynced = data['synced'] as bool? ?? false;
-
-      // Get phone's current timestamp (milliseconds)
-      final phoneTimestamp = DateTime.now().millisecondsSinceEpoch;
-
-      // Check if sync is needed
-      bool needsSync = false;
-      String reason = '';
-
-      if (deviceTimestamp == 0) {
-        needsSync = true;
-        reason = 'device timestamp is zero';
-      } else if (!isSynced) {
-        needsSync = true;
-        reason = 'device time not synced with server';
-      } else {
-        // Check drift (difference between phone and device time)
-        final driftMs = (phoneTimestamp - deviceTimestamp).abs();
-        final driftSeconds = driftMs / 1000;
-
-        if (driftSeconds > 2.0) {
-          needsSync = true;
-          reason = 'time drift ${driftSeconds.toStringAsFixed(1)}s (> 2s threshold)';
-        }
-      }
-
-      if (needsSync) {
-        await _syncDeviceTimestamp(deviceId, localIp, phoneTimestamp);
-        return true;
-      }
-      return false;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  /// Sync device timestamp from phone
-  Future<void> _syncDeviceTimestamp(String deviceId, String localIp, int timestampMs) async {
-    if (_localDio == null) throw Exception('Service not initialized');
-
-    // Resolve address (mDNS if needed)
-    final resolvedIp = await _resolveAddress(localIp);
-
-    try {
-      final url = 'http://$resolvedIp/$deviceId/timestamp';
-      final response = await _localDio!.post(
-        url,
-        data: jsonEncode({'timestamp': timestampMs}),
-        options: Options(
-          headers: {'Content-Type': 'application/json'},
-        ),
-      );
-
-      if (response.statusCode == 200) {
-        final data = response.data as Map<String, dynamic>;
-        final success = data['success'] as bool? ?? false;
-        if (!success) {
-          throw ApiException(message: 'Failed to sync device time');
-        }
-      } else {
-        throw ApiException(message: 'Failed to sync device time: ${response.statusCode}');
-      }
-    } catch (e) {
-      rethrow;
-    }
+    await prefs.remove('device_cache_$deviceId');
+    await prefs.remove('device_config_$deviceId');
   }
 }
 
@@ -861,8 +398,9 @@ class OfflineDeviceService {
 class SyncResult {
   final int synced;
   final int failed;
+  final bool needsLogin;
 
-  SyncResult({required this.synced, required this.failed});
+  SyncResult({required this.synced, required this.failed, this.needsLogin = false});
 
   bool get hasFailures => failed > 0;
   bool get allSynced => failed == 0 && synced > 0;

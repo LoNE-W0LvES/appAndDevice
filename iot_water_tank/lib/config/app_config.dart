@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
+
 /// ============================================================
 /// APPLICATION CONFIGURATION
 /// ============================================================
@@ -10,12 +12,8 @@ class AppConfig {
   // 🔧 QUICK SETTINGS - MODIFY THESE FOR YOUR PROJECT
   // ============================================================
 
-  /// Server URL (without trailing slash)
-  /// Examples:
-  ///   - Production: 'https://your-domain.com'
-  ///   - Local dev:  'http://192.168.1.100:3000'
-  ///   - Emulator:   'http://10.0.2.2:3000'
-  static const String baseUrl = 'http://103.136.236.16';
+  /// IoT Hub server URL (HTTPS only, without trailing slash)
+  static const String baseUrl = 'https://iot-hub.mooo.com';
 
   /// App display name (shown in UI)
   static const String appName = 'IoT Water Tank';
@@ -23,10 +21,8 @@ class AppConfig {
   /// App version
   static const String appVersion = '1.0.0';
 
-  /// Project ID filter - filters devices by project
-  /// Set to null to show ALL projects
-  /// Set to a string like 'wt001' to show only that project's devices
-  static const String? projectId = 'wt001';
+  // Projects: the server is multi-project. The project of each device comes
+  // from the device itself (device.projectId), never from app config.
 
   // ============================================================
   // ⏱️ TIMING CONFIGURATION
@@ -63,36 +59,29 @@ class AppConfig {
   static const int mdnsHealthCheckTimeout = 2;
 
   // ============================================================
-  // 📡 MQTT CONFIGURATION
+  // 🔄 POLLING (live data comes from the HTTPS API, not MQTT)
   // ============================================================
+  //
+  // The app does not connect to the MQTT broker: the broker is TLS-only and
+  // only devices and the server have logins. Live data is polled instead.
 
-  /// MQTT Broker URL (without protocol prefix)
-  /// Examples:
-  ///   - Production: 'your-mqtt-broker.com'
-  ///   - Local: '192.168.1.100'
-  static const String mqttBrokerUrl = '103.136.236.16';
+  /// Poll interval while a device screen is open (seconds)
+  static const int livePollSeconds = 4;
 
-  /// MQTT Broker Port
-  static const int mqttBrokerPort = 1883;
+  /// Poll interval for the device list (seconds)
+  static const int listPollSeconds = 60;
 
-  /// MQTT Keep Alive period (seconds)
-  static const int mqttKeepAlive = 60;
+  /// Poll interval for the no-account QR view (seconds); 429 doubles it
+  static const int appCodePollSeconds = 5;
 
-  /// MQTT Auto Reconnect
-  static const bool mqttAutoReconnect = true;
-
-  /// MQTT QoS level (0 = at most once, 1 = at least once, 2 = exactly once)
-  static const int mqttQos = 1;
-
-  /// Enable MQTT logging
-  static const bool logMqtt = true;
 
   // ============================================================
   // 🐛 DEBUG CONFIGURATION
   // ============================================================
 
-  /// Master debug flag - set to false to disable ALL console logging
-  static const bool enableDebugMode = true;
+  /// Master debug flag - logging is only on in debug builds.
+  /// Never log passwords, cookies, app codes or tokens.
+  static const bool enableDebugMode = kDebugMode;
 
   /// Enable/disable specific log categories (only works if enableDebugMode = true)
   static const bool logApiCalls = true;
@@ -112,25 +101,33 @@ class AppConfig {
   static const String signInEndpoint = '$apiPrefix/auth/sign-in/email';
   static const String signUpEndpoint = '$apiPrefix/auth/sign-up/email';
   static const String signOutEndpoint = '$apiPrefix/auth/sign-out';
+  static const String getSessionEndpoint = '$apiPrefix/auth/get-session';
+  static const String sendOtpEndpoint = '$apiPrefix/auth/two-factor/send-otp';
+  static const String verifyOtpEndpoint = '$apiPrefix/auth/two-factor/verify-otp';
+  static const String verifyTotpEndpoint = '$apiPrefix/auth/two-factor/verify-totp';
 
-  // Device endpoints
+  // Device endpoints (signed in)
   static const String devicesEndpoint = '$apiPrefix/devices';
-  static const String deviceConfigEndpoint = '$apiPrefix/device/config';
-  static const String deviceControlEndpoint = '$apiPrefix/device/control';
-  static const String deviceTelemetryEndpoint = '$apiPrefix/device/telemetry';
+
+  /// GET /api/devices/{id}/local-access -> {deviceId, localToken, apPassword}
+  static String localAccessEndpoint(String id) => '$devicesEndpoint/$id/local-access';
+
+  // No-account QR mode (header: "Authorization: AppCode ac_...")
+  static const String appDeviceEndpoint = '$apiPrefix/app/device';
+  static const String appDeviceControlEndpoint = '$apiPrefix/app/device/control';
 
   // ============================================================
   // 🔐 SESSION & STORAGE KEYS (Do not modify unless you know what you're doing)
   // ============================================================
 
-  /// Cookie name used by better-auth for session tokens
-  static const String sessionCookieName = 'better-auth.session_token';
-
   /// Local storage keys
   static const String sessionStorageKey = 'user_session';
   static const String keepLoggedInKey = 'keep_logged_in';
-  static const String dashboardUsernameKey = 'dashboard_username';
-  static const String dashboardPasswordKey = 'dashboard_password';
+  /// Old keys: the app used to store the login password in plain text.
+  /// Only used to delete those values on startup.
+  static const String legacyDashboardUsernameKey = 'dashboard_username';
+  static const String legacyDashboardPasswordKey = 'dashboard_password';
+  static const String appCodesKey = 'app_codes';
   static const String offlineModeKey = 'offline_mode_enabled';
   static const String offlineDevicesKey = 'offline_devices';
 
@@ -138,13 +135,15 @@ class AppConfig {
   // ⚙️ SYSTEM CONTROL KEYS
   // ============================================================
 
-  /// Control keys that are system-managed (not user-editable in UI)
+  /// Keys that are system-managed and never shown in the UI
   static const List<String> systemControlKeys = [
     'force_update',
     'config_update',
+    'auto_update',
+    'Status',
   ];
 
-  /// Check if a control key is a system key
+  /// Check if a key is a system key (hidden from the UI)
   static bool isSystemControl(String key) {
     return systemControlKeys.contains(key);
   }
@@ -219,19 +218,11 @@ class AppConfig {
     }
   }
 
-  /// MQTT debug print
-  static void mqttLog(String message) {
-    if (enableDebugMode && logMqtt) {
-      // ignore: avoid_print
-      print('[MQTT] $message');
-    }
-  }
-
   /// Error log - always prints regardless of enableDebugMode
   static void errorLog(String message, {dynamic error, StackTrace? stackTrace}) {
     // ignore: avoid_print
     print('[ERROR] $message');
-    if (error != null) {
+    if (error != null && enableDebugMode) {
       // ignore: avoid_print
       print('Error details: $error');
     }

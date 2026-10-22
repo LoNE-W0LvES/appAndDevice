@@ -66,8 +66,8 @@ class OfflineModeService {
     // Clear all saved credentials
     await _prefs?.remove(AppConfig.sessionStorageKey);
     await _prefs?.remove(AppConfig.keepLoggedInKey);
-    await _prefs?.remove(AppConfig.dashboardUsernameKey);
-    await _prefs?.remove(AppConfig.dashboardPasswordKey);
+    await _prefs?.remove(AppConfig.legacyDashboardUsernameKey);
+    await _prefs?.remove(AppConfig.legacyDashboardPasswordKey);
 
     AppConfig.offlineLog('Offline mode enabled and credentials cleared');
   }
