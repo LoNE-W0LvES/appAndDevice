@@ -51,7 +51,8 @@ class FieldView {
   bool get boolValue => value is bool ? value as bool : (value is num ? value != 0 : value == 'true');
 }
 
-/// Grid of read-only telemetry values
+
+/// Two-column grid of read-only values
 class TelemetryGrid extends StatelessWidget {
   final List<FieldView> fields;
 
@@ -60,37 +61,30 @@ class TelemetryGrid extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (fields.isEmpty) return const SizedBox.shrink();
-    final colorScheme = Theme.of(context).colorScheme;
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
 
     return LayoutBuilder(builder: (context, constraints) {
-      final width = (constraints.maxWidth - 12) / 2;
+      final width = (constraints.maxWidth - 10) / 2;
       return Wrap(
-        spacing: 12,
-        runSpacing: 12,
+        spacing: 10,
+        runSpacing: 10,
         children: fields.map((f) {
           return SizedBox(
             width: width,
             child: Card(
-              margin: EdgeInsets.zero,
               child: Padding(
-                padding: const EdgeInsets.all(14),
+                padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      f.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurface.withOpacity(0.7),
-                          ),
-                    ),
-                    const SizedBox(height: 6),
+                    Text(f.label,
+                        maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: muted)),
+                    const SizedBox(height: 4),
                     Text(
                       f.displayValue,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+                      style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
                     ),
                   ],
                 ),
@@ -103,13 +97,14 @@ class TelemetryGrid extends StatelessWidget {
   }
 }
 
-/// One control, drawn by type. [onChanged] null = read only.
-class ControlTile extends StatelessWidget {
+/// One control row, drawn by type. [onChanged] null = read only.
+/// Put several inside a Group.
+class ControlRow extends StatelessWidget {
   final FieldView field;
   final bool busy;
   final ValueChanged<dynamic>? onChanged;
 
-  const ControlTile({super.key, required this.field, this.busy = false, this.onChanged});
+  const ControlRow({super.key, required this.field, this.busy = false, this.onChanged});
 
   @override
   Widget build(BuildContext context) {
@@ -117,12 +112,11 @@ class ControlTile extends StatelessWidget {
     final type = field.options != null && field.options!.isNotEmpty ? 'dropdown' : field.type;
 
     Widget trailing;
+    VoidCallback? onTap;
     switch (type) {
       case 'boolean':
-        trailing = Switch(
-          value: field.boolValue,
-          onChanged: enabled ? (v) => onChanged!(v) : null,
-        );
+        trailing = Switch(value: field.boolValue, onChanged: enabled ? (v) => onChanged!(v) : null);
+        if (enabled) onTap = () => onChanged!(!field.boolValue);
         break;
       case 'dropdown':
         final options = field.options ?? const <String>[];
@@ -130,25 +124,30 @@ class ControlTile extends StatelessWidget {
         trailing = DropdownButton<String>(
           value: current,
           hint: Text(field.value?.toString() ?? '-'),
+          underline: const SizedBox.shrink(),
+          borderRadius: BorderRadius.circular(12),
           items: options.map((o) => DropdownMenuItem(value: o, child: Text(o))).toList(),
           onChanged: enabled ? (v) => v == null ? null : onChanged!(v) : null,
         );
         break;
       default:
-        trailing = TextButton(
-          onPressed: enabled ? () => _editValue(context, type) : null,
-          child: Text(field.displayValue),
+        trailing = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(field.displayValue, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+            if (enabled) ...[
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right, size: 20, color: Theme.of(context).colorScheme.onSurfaceVariant),
+            ],
+          ],
         );
+        if (enabled) onTap = () => _editValue(context, type);
     }
 
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: ListTile(
-        title: Text(field.label),
-        trailing: busy
-            ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2))
-            : trailing,
-      ),
+    return ListTile(
+      title: Text(field.label),
+      onTap: onTap,
+      trailing: busy ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)) : trailing,
     );
   }
 
@@ -162,8 +161,10 @@ class ControlTile extends StatelessWidget {
         content: TextField(
           controller: controller,
           autofocus: true,
-          keyboardType: isNumber ? const TextInputType.numberWithOptions(decimal: true, signed: true) : TextInputType.text,
+          keyboardType:
+              isNumber ? const TextInputType.numberWithOptions(decimal: true, signed: true) : TextInputType.text,
           decoration: InputDecoration(suffixText: field.unit),
+          onSubmitted: (v) => Navigator.pop(ctx, v),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
@@ -184,26 +185,5 @@ class ControlTile extends StatelessWidget {
     } else {
       onChanged!(result);
     }
-  }
-}
-
-/// Section title
-class SectionTitle extends StatelessWidget {
-  final String text;
-  const SectionTitle(this.text, {super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 20, bottom: 10),
-      child: Text(
-        text.toUpperCase(),
-        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-              color: Theme.of(context).colorScheme.primary,
-              fontWeight: FontWeight.bold,
-              letterSpacing: 0.8,
-            ),
-      ),
-    );
   }
 }

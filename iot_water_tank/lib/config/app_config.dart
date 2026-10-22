@@ -16,7 +16,7 @@ class AppConfig {
   static const String baseUrl = 'https://iot-hub.mooo.com';
 
   /// App display name (shown in UI)
-  static const String appName = 'IoT Water Tank';
+  static const String appName = 'IoT Hub';
 
   /// App version
   static const String appVersion = '1.0.0';

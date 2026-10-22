@@ -1,22 +1,21 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../config/app_config.dart';
 import '../models/device.dart';
 import '../models/device_config_parameter.dart';
 import '../providers/device_provider.dart';
-import '../services/device_service.dart';
 import '../services/offline_device_service.dart';
 import '../utils/api_exception.dart';
-import '../config/app_config.dart';
 import '../widgets/dynamic_fields.dart';
+import '../widgets/ui.dart';
 
-/// Screen for editing device configuration parameters
+/// Edit the device's configuration. Only changed fields are sent:
+/// to the device directly when it is on this network, else to the server,
+/// which pushes the change to the device.
 class DeviceConfigEditScreen extends StatefulWidget {
   final Device device;
 
-  const DeviceConfigEditScreen({
-    Key? key,
-    required this.device,
-  }) : super(key: key);
+  const DeviceConfigEditScreen({super.key, required this.device});
 
   @override
   State<DeviceConfigEditScreen> createState() => _DeviceConfigEditScreenState();
@@ -24,597 +23,225 @@ class DeviceConfigEditScreen extends StatefulWidget {
 
 class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
   final _formKey = GlobalKey<FormState>();
-  final _deviceService = DeviceService();
   final _offlineDeviceService = OfflineDeviceService();
 
-  // Track original and modified config
-  late Map<String, DeviceConfigParameter> _originalConfig;
-  late Map<String, DeviceConfigParameter> _modifiedConfig;
-
-  // Track which fields changed
-  final Set<String> _changedFields = {};
-
+  late final Map<String, DeviceConfigParameter> _original = Map.from(widget.device.deviceConfig);
+  late final Map<String, DeviceConfigParameter> _edited = Map.from(widget.device.deviceConfig);
+  final Set<String> _changed = {};
   bool _isSaving = false;
-  bool _isRemoving = false;
 
   @override
   void initState() {
     super.initState();
-    _deviceService.initialize();
     _offlineDeviceService.initialize();
-    _originalConfig = Map.from(widget.device.deviceConfig);
-    _modifiedConfig = Map.from(widget.device.deviceConfig);
   }
 
-  /// Check if a field has changed
-  bool _hasChanged(String key) {
-    return _changedFields.contains(key);
-  }
-
-  /// Mark field as changed and update modified config
-  void _updateField(String key, dynamic newValue) {
+  void _update(String key, dynamic value) {
     setState(() {
-      final param = _modifiedConfig[key]!;
-      _modifiedConfig[key] = param.withNewValue(newValue);
-
-      // Mark as changed only if different from original
-      if (newValue != _originalConfig[key]?.value) {
-        _changedFields.add(key);
+      _edited[key] = _edited[key]!.withNewValue(value);
+      if (value != _original[key]?.value) {
+        _changed.add(key);
       } else {
-        _changedFields.remove(key);
+        _changed.remove(key);
       }
     });
   }
 
-  /// Save configuration changes (changed fields only).
-  /// LOCAL device first when it is on this network, else PATCH the server,
-  /// which pushes the change to the device.
-  Future<void> _handleSave() async {
-    if (!_formKey.currentState!.validate()) return;
-    if (_changedFields.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No changes to save'), duration: Duration(seconds: 2)),
-      );
-      return;
-    }
-
+  Future<void> _save() async {
+    if (!_formKey.currentState!.validate() || _changed.isEmpty) return;
     setState(() => _isSaving = true);
 
     try {
-      final changed = <String, dynamic>{
-        for (final key in _changedFields) key: _modifiedConfig[key]!.value,
-      };
+      final changed = {for (final key in _changed) key: _edited[key]!.value};
       final target = await _offlineDeviceService.updateConfig(widget.device, changed);
-
       if (!mounted) return;
-      context.read<DeviceProvider>().setSelectedDevice(
-            widget.device.copyWith(deviceConfig: _modifiedConfig),
-          );
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '${_changedFields.length} setting(s) saved '
-            '${target == UpdateTarget.local ? 'on the device' : 'on the server'}.',
-          ),
-          backgroundColor: Colors.green,
-          duration: const Duration(seconds: 2),
-        ),
+      context.read<DeviceProvider>().setSelectedDevice(widget.device.copyWith(deviceConfig: _edited));
+      toast(
+        context,
+        '${_changed.length} setting${_changed.length == 1 ? '' : 's'} saved '
+        '${target == UpdateTarget.local ? 'on the device' : 'on the server'}',
       );
       Navigator.pop(context);
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _isSaving = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.message), backgroundColor: Colors.red, duration: const Duration(seconds: 4)),
-      );
-    } catch (e) {
+      toast(context, e.message, error: true);
+    } catch (_) {
       if (!mounted) return;
       setState(() => _isSaving = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('An unexpected error occurred. Please try again.'),
-          backgroundColor: Colors.red,
-          duration: Duration(seconds: 4),
-        ),
-      );
+      toast(context, 'Something went wrong. Please try again.', error: true);
     }
   }
 
-  /// Handle device removal
-  Future<void> _handleRemoveDevice() async {
-    // Show confirmation dialog
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Remove Device?'),
-        content: Text(
-          'Are you sure you want to remove ${widget.device.name} from your account? '
-          'You will need the Device ID to add it again.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            style: FilledButton.styleFrom(
-              backgroundColor: Colors.red,
-            ),
-            child: const Text('Remove'),
-          ),
-        ],
-      ),
+  Future<bool> _confirmDiscard() async {
+    if (_changed.isEmpty) return true;
+    return confirm(
+      context,
+      title: 'Discard changes?',
+      message: 'You have ${_changed.length} unsaved change${_changed.length == 1 ? '' : 's'}.',
+      action: 'Discard',
+      danger: true,
     );
-
-    if (confirmed != true) return;
-
-    setState(() {
-      _isRemoving = true;
-    });
-
-    try {
-      final result = await _deviceService.unclaimDevice(widget.device.deviceId);
-
-      if (!mounted) return;
-
-      // Show success message
-      final message = result['message'] ?? 'Device removed successfully';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(message),
-          backgroundColor: Colors.green,
-          duration: const Duration(seconds: 3),
-        ),
-      );
-
-      // Refresh device list
-      await context.read<DeviceProvider>().refreshDevices();
-
-      // Navigate back to device list (pop all routes)
-      if (mounted) {
-        Navigator.of(context).popUntil((route) => route.isFirst);
-      }
-    } on ApiException catch (e) {
-      if (!mounted) return;
-
-      setState(() {
-        _isRemoving = false;
-      });
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(e.message),
-          backgroundColor: Colors.red,
-          duration: const Duration(seconds: 4),
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-
-      setState(() {
-        _isRemoving = false;
-      });
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('An unexpected error occurred. Please try again.'),
-          backgroundColor: Colors.red,
-          duration: Duration(seconds: 4),
-        ),
-      );
-    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
+    final pending = widget.device.controlData['config_update']?.boolValue ?? false;
+    final fields = _edited.entries
+        .where((e) => !e.value.hidden && !e.value.system && !AppConfig.isSystemControl(e.key))
+        .toList();
 
-    // Get config_update flag status
-    final configUpdateFlag = widget.device.controlData['config_update'];
-    final isConfigPending = configUpdateFlag?.boolValue ?? false;
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Device Configuration'),
-        actions: [
-          // Save button in AppBar
-          if (_changedFields.isNotEmpty)
-            TextButton.icon(
-              onPressed: _isSaving ? null : _handleSave,
-              icon: _isSaving
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.save),
-              label: Text(_isSaving ? 'Saving...' : 'Save'),
-            ),
-        ],
-      ),
-      body: Stack(
-        children: [
-          Form(
-            key: _formKey,
-            child: ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                // Config Update Status Banner
-                if (isConfigPending)
-                  Card(
-                    color: Colors.orange.shade100,
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.pending_actions,
-                            color: Colors.orange.shade900,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              'Configuration update pending. Device will apply changes soon.',
-                              style: TextStyle(
-                                color: Colors.orange.shade900,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                const SizedBox(height: 8),
-
-                // Device Info
-                Text(
-                  'DEVICE: ${widget.device.name}',
-                  style: textTheme.titleSmall?.copyWith(
-                    color: colorScheme.primary,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 16),
-
-                // Configuration Parameters
-                if (_modifiedConfig.isEmpty)
-                  Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(48),
-                      child: Column(
-                        children: [
-                          Icon(
-                            Icons.settings,
-                            size: 64,
-                            color: colorScheme.outline,
-                          ),
-                          const SizedBox(height: 16),
-                          Text(
-                            'No configuration parameters available',
-                            style: textTheme.bodyMedium?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                else
-                  ..._modifiedConfig.entries
-                      .where((entry) => !entry.value.hidden && !entry.value.system && !AppConfig.isSystemControl(entry.key))
-                      .map((entry) {
-                    return _buildConfigField(entry.key, entry.value);
-                  }),
-
-                const SizedBox(height: 32),
-
-                // Danger Zone Section
-                Text(
-                  'DANGER ZONE',
-                  style: textTheme.titleSmall?.copyWith(
-                    color: Colors.red,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
+    return PopScope(
+      canPop: _changed.isEmpty || _isSaving,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        if (await _confirmDiscard() && context.mounted) Navigator.pop(context);
+      },
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Configuration')),
+        body: Form(
+          key: _formKey,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
+            children: [
+              Text(widget.device.name, style: Theme.of(context).textTheme.bodySmall),
+              if (pending) ...[
                 const SizedBox(height: 12),
-
-                Card(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: BorderSide(
-                      color: Colors.red.withOpacity(0.5),
-                      width: 1,
-                    ),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            const Icon(
-                              Icons.warning_outlined,
-                              color: Colors.red,
-                              size: 20,
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              'Remove Device',
-                              style: textTheme.titleMedium?.copyWith(
-                                color: Colors.red,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          'Remove this device from your account. This action cannot be undone.',
-                          style: textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        OutlinedButton.icon(
-                          onPressed: _isRemoving ? null : _handleRemoveDevice,
-                          icon: _isRemoving
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.delete_outline),
-                          label: Text(
-                            _isRemoving ? 'Removing...' : 'Remove Device',
-                          ),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: Colors.red,
-                            side: const BorderSide(color: Colors.red),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 24,
-                              vertical: 12,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                const SizedBox(height: 80), // Space for FAB
+                const Notice('A configuration update is waiting. The device will apply it soon.',
+                    tone: NoticeTone.warn),
               ],
-            ),
+              const SizedBox(height: 8),
+              if (fields.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 48),
+                  child: EmptyState(icon: Icons.tune, title: 'Nothing to configure'),
+                )
+              else
+                ...fields.map((e) => _field(e.key, e.value)),
+            ],
           ),
-
-          // Full screen loading overlay
-          if (_isSaving || _isRemoving)
-            Container(
-              color: Colors.black.withOpacity(0.5),
-              child: Center(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const CircularProgressIndicator(),
-                        const SizedBox(height: 16),
-                        Text(_isSaving
-                          ? 'Saving configuration...'
-                          : 'Removing device...'),
-                      ],
-                    ),
+        ),
+        bottomNavigationBar: _changed.isEmpty
+            ? null
+            : SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: FilledButton(
+                    onPressed: _isSaving ? null : _save,
+                    child: _isSaving
+                        ? const Spinner()
+                        : Text('Save ${_changed.length} change${_changed.length == 1 ? '' : 's'}'),
                   ),
                 ),
               ),
-            ),
+      ),
+    );
+  }
+
+  Widget _field(String key, DeviceConfigParameter param) {
+    final scheme = Theme.of(context).colorScheme;
+    final changed = _changed.contains(key);
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  FieldView.niceLabel(key, param.label),
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (changed) Text('Changed', style: TextStyle(fontSize: 12, color: scheme.primary)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _input(key, param),
+          if (param.lastModified != null) ...[
+            const SizedBox(height: 6),
+            Text('Last changed ${_ago(param.lastModified!)}', style: Theme.of(context).textTheme.bodySmall),
+          ],
         ],
       ),
-      floatingActionButton: _changedFields.isNotEmpty
-          ? FloatingActionButton.extended(
-              onPressed: _isSaving ? null : _handleSave,
-              icon: const Icon(Icons.save),
-              label: Text('Save ${_changedFields.length} Change(s)'),
-            )
-          : null,
     );
   }
 
-  Widget _buildConfigField(String key, DeviceConfigParameter param) {
-    final hasChanged = _hasChanged(key);
-    final colorScheme = Theme.of(context).colorScheme;
-
-    return Card(
-      elevation: hasChanged ? 4 : 1,
-      color: hasChanged
-          ? colorScheme.primaryContainer.withOpacity(0.3)
-          : null,
-      margin: const EdgeInsets.only(bottom: 12),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    FieldView.niceLabel(key, param.label),
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.bold,
-                        ),
-                  ),
-                ),
-                if (hasChanged)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colorScheme.primary,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      'Modified',
-                      style: TextStyle(
-                        color: colorScheme.onPrimary,
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            _buildFieldByType(key, param),
-            if (param.lastModified != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                'Last modified: ${_formatTimestamp(param.lastModified!)}',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
-                      fontStyle: FontStyle.italic,
-                    ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFieldByType(String key, DeviceConfigParameter param) {
+  Widget _input(String key, DeviceConfigParameter param) {
     switch (param.type) {
       case 'boolean':
-        return SwitchListTile(
-          value: param.boolValue,
-          onChanged: (value) => _updateField(key, value),
-          title: Text(param.boolValue ? 'Enabled' : 'Disabled'),
-          contentPadding: EdgeInsets.zero,
+        return Card(
+          child: SwitchListTile(
+            value: param.boolValue,
+            onChanged: (v) => _update(key, v),
+            title: Text(param.boolValue ? 'On' : 'Off'),
+          ),
         );
 
       case 'number':
         return TextFormField(
-          initialValue: param.numberValue.toString(),
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(
-            border: const OutlineInputBorder(),
-            suffixText: 'number',
-          ),
-          validator: (value) {
-            if (value == null || value.isEmpty) {
-              return 'Please enter a value';
-            }
-            if (double.tryParse(value) == null) {
-              return 'Please enter a valid number';
-            }
+          initialValue: _numberText(param.numberValue),
+          keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
+          validator: (v) {
+            if (v == null || v.trim().isEmpty) return 'Enter a value';
+            if (double.tryParse(v.trim()) == null) return 'Enter a number';
             return null;
           },
-          onChanged: (value) {
-            final numValue = double.tryParse(value);
-            if (numValue != null) {
-              _updateField(key, numValue);
-            }
+          onChanged: (v) {
+            final n = double.tryParse(v.trim());
+            if (n != null) _update(key, n);
           },
         );
 
       case 'dropdown':
-        final options = param.options ?? [];
-        final currentValue = param.stringValue;
-
+        final options = param.options ?? const <String>[];
         if (options.isEmpty) {
-          return Text(
-            'No options available',
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          return Text('No options available', style: TextStyle(color: Theme.of(context).colorScheme.error));
+        }
+        final current = options.contains(param.stringValue) ? param.stringValue : null;
+        if (options.length <= 4) {
+          return SizedBox(
+            width: double.infinity,
+            child: SegmentedButton<String>(
+              segments: options.map((o) => ButtonSegment(value: o, label: Text(o))).toList(),
+              selected: current == null ? <String>{} : {current},
+              emptySelectionAllowed: true,
+              showSelectedIcon: false,
+              onSelectionChanged: (s) {
+                if (s.isNotEmpty) _update(key, s.first);
+              },
+            ),
           );
         }
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Segmented buttons for dropdown options
-            Row(
-              children: options.map((option) {
-                final isSelected = option == currentValue;
-                return Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: OutlinedButton(
-                      onPressed: () => _updateField(key, option),
-                      style: OutlinedButton.styleFrom(
-                        backgroundColor: isSelected
-                            ? Theme.of(context).colorScheme.primaryContainer
-                            : null,
-                        foregroundColor: isSelected
-                            ? Theme.of(context).colorScheme.onPrimaryContainer
-                            : Theme.of(context).colorScheme.onSurface,
-                        side: BorderSide(
-                          color: isSelected
-                              ? Theme.of(context).colorScheme.primary
-                              : Theme.of(context).colorScheme.outline,
-                          width: isSelected ? 2 : 1,
-                        ),
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                      ),
-                      child: Text(
-                        option,
-                        style: TextStyle(
-                          fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                        ),
-                      ),
-                    ),
-                  ),
-                );
-              }).toList(),
-            ),
-          ],
+        return DropdownButtonFormField<String>(
+          initialValue: current,
+          items: options.map((o) => DropdownMenuItem(value: o, child: Text(o))).toList(),
+          onChanged: (v) {
+            if (v != null) _update(key, v);
+          },
         );
 
       case 'string':
       default:
         return TextFormField(
           initialValue: param.stringValue,
-          decoration: const InputDecoration(
-            border: OutlineInputBorder(),
-          ),
-          validator: (value) {
-            if (value == null || value.isEmpty) {
-              return 'Please enter a value';
-            }
-            return null;
-          },
-          onChanged: (value) => _updateField(key, value),
+          validator: (v) => (v == null || v.isEmpty) ? 'Enter a value' : null,
+          onChanged: (v) => _update(key, v),
         );
     }
   }
 
-  String _formatTimestamp(int timestamp) {
-    final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
-    final now = DateTime.now();
-    final difference = now.difference(date);
+  String _numberText(double n) => n == n.roundToDouble() ? n.toInt().toString() : n.toString();
 
-    if (difference.inSeconds < 60) {
-      return '${difference.inSeconds}s ago';
-    } else if (difference.inMinutes < 60) {
-      return '${difference.inMinutes}m ago';
-    } else if (difference.inHours < 24) {
-      return '${difference.inHours}h ago';
-    } else if (difference.inDays < 7) {
-      return '${difference.inDays}d ago';
-    } else {
-      return '${date.day}/${date.month}/${date.year}';
-    }
+  String _ago(int timestamp) {
+    final date = DateTime.fromMillisecondsSinceEpoch(timestamp);
+    final diff = DateTime.now().difference(date);
+    if (diff.inSeconds < 60) return '${diff.inSeconds}s ago';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+    if (diff.inHours < 24) return '${diff.inHours}h ago';
+    if (diff.inDays < 7) return '${diff.inDays}d ago';
+    return 'on ${date.day}/${date.month}/${date.year}';
   }
 }

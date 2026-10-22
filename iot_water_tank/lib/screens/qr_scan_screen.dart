@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import '../services/app_code_service.dart';
+import '../widgets/ui.dart';
 import 'app_code_device_screen.dart';
 
 /// Scan a device's QR code (app code "ac_...") to view or control it
@@ -93,65 +94,63 @@ class _QrScanScreenState extends State<QrScanScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Scan device QR'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.keyboard),
-            tooltip: 'Enter code',
-            onPressed: _enterManually,
-          ),
-        ],
-      ),
-      body: Column(
+      appBar: AppBar(title: const Text('Scan device QR')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
         children: [
-          AspectRatio(
-            aspectRatio: 1,
-            child: MobileScanner(
-              controller: _controller,
-              onDetect: _onDetect,
-              errorBuilder: (context, error) => Center(
-                child: Padding(
+          ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: AspectRatio(
+              aspectRatio: 1,
+              child: MobileScanner(
+                controller: _controller,
+                onDetect: _onDetect,
+                errorBuilder: (context, error) => Container(
+                  color: Theme.of(context).colorScheme.surface,
                   padding: const EdgeInsets.all(24),
+                  alignment: Alignment.center,
                   child: Text(
                     'Camera not available. Allow camera access, or enter the code by hand.',
                     textAlign: TextAlign.center,
+                    style: TextStyle(color: muted),
                   ),
                 ),
               ),
             ),
           ),
-          const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              'Point the camera at the QR code shown on the device page of the IoT Hub website.',
-              textAlign: TextAlign.center,
-            ),
+          const SizedBox(height: 16),
+          Text(
+            'Point the camera at the QR code on the device page of the IoT Hub website. '
+            'No account needed.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: muted),
+          ),
+          const SizedBox(height: 16),
+          OutlinedButton.icon(
+            onPressed: _enterManually,
+            icon: const Icon(Icons.keyboard_outlined, size: 18),
+            label: const Text('Enter code by hand'),
           ),
           if (_saved.isNotEmpty)
-            Expanded(
-              child: ListView(
-                children: [
-                  const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 16),
-                    child: Text('Scanned before', style: TextStyle(fontWeight: FontWeight.bold)),
-                  ),
-                  ..._saved.map((c) => ListTile(
+            Group(
+              title: 'Scanned before',
+              children: _saved
+                  .map((c) => ListTile(
                         leading: const Icon(Icons.qr_code_2),
                         title: Text(c.name),
                         onTap: () => _open(c.code),
                         trailing: IconButton(
-                          icon: const Icon(Icons.delete_outline),
+                          icon: const Icon(Icons.close, size: 18),
                           tooltip: 'Forget',
                           onPressed: () async {
                             await _service.removeCode(c.code);
                             await _loadSaved();
                           },
                         ),
-                      )),
-                ],
-              ),
+                      ))
+                  .toList(),
             ),
         ],
       ),

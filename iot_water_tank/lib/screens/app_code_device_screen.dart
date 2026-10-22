@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 import '../config/app_config.dart';
 import '../services/app_code_service.dart';
 import '../utils/api_exception.dart';
+import '../theme/app_themes.dart';
 import '../widgets/dynamic_fields.dart';
+import '../widgets/ui.dart';
 
 /// Device view for no-account QR mode. Polls every few seconds while open,
 /// backs off on 429, stops in the background.
@@ -86,9 +88,7 @@ class _AppCodeDeviceScreenState extends State<AppCodeDeviceScreen> with WidgetsB
       await _load();
     } on ApiException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(e.message), backgroundColor: Colors.red),
-        );
+        toast(context, e.message, error: true);
       }
     } finally {
       if (mounted) setState(() => _busy.remove(field.key));
@@ -99,68 +99,67 @@ class _AppCodeDeviceScreenState extends State<AppCodeDeviceScreen> with WidgetsB
   Widget build(BuildContext context) {
     final device = _device;
     return Scaffold(
-      appBar: AppBar(title: Text(device?.name ?? 'Device')),
+      appBar: AppBar(title: Text(device?.name ?? 'Device', maxLines: 1, overflow: TextOverflow.ellipsis)),
       body: device == null
-          ? Center(
-              child: _error == null
-                  ? const CircularProgressIndicator()
-                  : Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Text(_error!, textAlign: TextAlign.center),
-                    ),
-            )
+          ? (_error == null
+              ? const Loading()
+              : EmptyState(icon: Icons.qr_code_2, title: 'Cannot open this device', message: _error))
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
                 children: [
-                  if (_error != null)
-                    Card(
-                      color: Colors.orange.shade100,
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Text(_error!, style: TextStyle(color: Colors.orange.shade900)),
-                      ),
-                    ),
-                  _header(context, device),
+                  _status(context, device),
+                  if (_error != null) ...[
+                    const SizedBox(height: 12),
+                    Notice(_error!, tone: NoticeTone.warn),
+                  ],
                   if (device.telemetry.isNotEmpty) ...[
-                    const SectionTitle('Readings'),
+                    const SectionLabel('Readings'),
                     TelemetryGrid(fields: device.telemetry),
                   ],
-                  if (device.controls.isNotEmpty) ...[
-                    SectionTitle(device.canControl ? 'Controls' : 'Controls (view only)'),
-                    ...device.controls.map((f) => ControlTile(
-                          field: f,
-                          busy: _busy.contains(f.key),
-                          onChanged: device.canControl ? (v) => _send(f, v) : null,
-                        )),
-                  ],
-                  if (device.settings.isNotEmpty) ...[
-                    const SectionTitle('Settings'),
-                    ...device.settings.map((f) => Card(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          child: ListTile(title: Text(f.label), trailing: Text(f.displayValue)),
-                        )),
-                  ],
+                  if (device.controls.isNotEmpty)
+                    Group(
+                      title: device.canControl ? 'Controls' : 'Controls (view only)',
+                      children: device.controls
+                          .map((f) => ControlRow(
+                                field: f,
+                                busy: _busy.contains(f.key),
+                                onChanged: device.canControl ? (v) => _send(f, v) : null,
+                              ))
+                          .toList(),
+                    ),
+                  if (device.settings.isNotEmpty)
+                    Group(
+                      title: 'Settings',
+                      children: device.settings
+                          .map((f) => ListTile(
+                                title: Text(f.label),
+                                trailing: Text(f.displayValue,
+                                    style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                              ))
+                          .toList(),
+                    ),
                 ],
               ),
             ),
     );
   }
 
-  Widget _header(BuildContext context, AppCodeDevice device) {
-    final color = device.online ? Colors.green : Colors.red;
-    return Card(
-      child: ListTile(
-        leading: Icon(Icons.circle, color: color, size: 14),
-        title: Text(device.online ? 'Online' : 'Offline'),
-        subtitle: Text([
-          if (device.projectName != null) device.projectName!,
-          if (device.firmwareVersion != null) 'Firmware ${device.firmwareVersion}',
-          if (!device.online && device.lastSeen != null)
-            'Last seen ${device.lastSeen!.toLocal().toString().split('.').first}',
-        ].join(' · ')),
-      ),
+  Widget _status(BuildContext context, AppCodeDevice device) {
+    final text = [
+      device.online ? 'Online' : 'Offline',
+      if (device.projectName != null) device.projectName!,
+      if (device.firmwareVersion != null) 'Firmware ${device.firmwareVersion}',
+      if (!device.online && device.lastSeen != null)
+        'Last seen ${device.lastSeen!.toLocal().toString().split('.').first}',
+    ].join(' · ');
+    return Row(
+      children: [
+        StatusDot(device.online ? AppThemes.good : AppThemes.bad),
+        const SizedBox(width: 8),
+        Expanded(child: Text(text, style: Theme.of(context).textTheme.bodySmall)),
+      ],
     );
   }
 }

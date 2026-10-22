@@ -1,20 +1,21 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import '../providers/auth_provider.dart';
+import '../models/device.dart';
 import '../providers/device_provider.dart';
 import '../providers/mdns_provider.dart';
 import '../services/offline_mode_service.dart';
-import '../widgets/loading_widget.dart';
-import '../widgets/error_widget.dart';
-import '../widgets/device_card.dart';
-import '../widgets/device_sidebar.dart';
-import 'water_tank_control_screen.dart';
+import '../widgets/ui.dart';
 import 'add_device_screen.dart';
-import 'login_screen.dart';
+import 'app_settings_screen.dart';
+import 'device_settings_screen.dart';
+import 'water_tank_control_screen.dart';
 
-/// Device list screen with filtering and pull-to-refresh
+enum _Sort { name, status, lastSeen }
+
+/// Home: the user's devices with search, sort and project filter.
+/// Tap a device to open it, long-press for its settings.
 class DeviceListScreen extends StatefulWidget {
-  const DeviceListScreen({Key? key}) : super(key: key);
+  const DeviceListScreen({super.key});
 
   @override
   State<DeviceListScreen> createState() => _DeviceListScreenState();
@@ -22,16 +23,23 @@ class DeviceListScreen extends StatefulWidget {
 
 class _DeviceListScreenState extends State<DeviceListScreen> {
   final _offlineModeService = OfflineModeService();
+  final _search = TextEditingController();
   bool _isOfflineMode = false;
+  _Sort _sort = _Sort.name;
 
   @override
   void initState() {
     super.initState();
-    // Fetch devices when screen loads
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkOfflineMode();
       _loadDevices();
     });
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
   }
 
   /// Load devices, then look for them on the local network
@@ -46,122 +54,41 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
   Future<void> _checkOfflineMode() async {
     await _offlineModeService.initialize();
     final isOffline = await _offlineModeService.isOfflineModeEnabled();
-    setState(() {
-      _isOfflineMode = isOffline;
-    });
+    if (mounted) setState(() => _isOfflineMode = isOffline);
   }
 
-  Future<void> _handleRefresh() async {
-    await context.read<DeviceProvider>().refreshDevices();
+  Future<void> _refresh() => context.read<DeviceProvider>().refreshDevices();
+
+  void _openDevice(Device device) {
+    final provider = context.read<DeviceProvider>();
+    provider.setSelectedDevice(device);
+    Navigator.push(context, MaterialPageRoute(builder: (_) => const WaterTankControlScreen()))
+        .then((_) => provider.clearSelectedDevice());
   }
 
-  void _showProjectFilter() {
-    final deviceProvider = context.read<DeviceProvider>();
-    final projects = deviceProvider.projects;
+  void _openSettings(Device device) {
+    Navigator.push(context, MaterialPageRoute(builder: (_) => DeviceSettingsScreen(device: device)));
+  }
 
-    if (projects.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('No projects available for filtering'),
-        ),
-      );
-      return;
+  List<Device> _visible(List<Device> devices) {
+    final q = _search.text.trim().toLowerCase();
+    final list = devices
+        .where((d) => q.isEmpty || d.name.toLowerCase().contains(q) || d.deviceId.toLowerCase().contains(q))
+        .toList();
+    switch (_sort) {
+      case _Sort.status:
+        list.sort((a, b) {
+          if (a.isOnline != b.isOnline) return a.isOnline ? -1 : 1;
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        });
+        break;
+      case _Sort.lastSeen:
+        list.sort((a, b) => (b.lastSeen ?? DateTime(1970)).compareTo(a.lastSeen ?? DateTime(1970)));
+        break;
+      case _Sort.name:
+        list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     }
-
-    showModalBottomSheet(
-      context: context,
-      builder: (context) {
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.all(16),
-              child: Row(
-                children: [
-                  Text(
-                    'Filter by Project',
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                  const Spacer(),
-                  IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.pop(context),
-                  ),
-                ],
-              ),
-            ),
-            const Divider(height: 1),
-            ListTile(
-              leading: const Icon(Icons.all_inclusive),
-              title: const Text('All Projects'),
-              trailing: deviceProvider.selectedProjectId == null
-                  ? const Icon(Icons.check)
-                  : null,
-              onTap: () {
-                deviceProvider.clearProjectFilter();
-                Navigator.pop(context);
-              },
-            ),
-            ...projects.entries.map((entry) {
-              final isSelected = deviceProvider.selectedProjectId == entry.key;
-              return ListTile(
-                leading: const Icon(Icons.folder_outlined),
-                title: Text(entry.value),
-                trailing: isSelected ? const Icon(Icons.check) : null,
-                onTap: () {
-                  deviceProvider.setProjectFilter(entry.key);
-                  Navigator.pop(context);
-                },
-              );
-            }),
-            const SizedBox(height: 16),
-          ],
-        );
-      },
-    );
-  }
-
-  void _handleLogout() async {
-    final title = _isOfflineMode ? 'Exit Offline Mode' : 'Logout';
-    final content = _isOfflineMode
-        ? 'Exit offline mode and return to login?'
-        : 'Are you sure you want to logout?';
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: Text(content),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(_isOfflineMode ? 'Exit' : 'Logout'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed == true && mounted) {
-      if (_isOfflineMode) {
-        // Exit offline mode
-        await _offlineModeService.disableOfflineMode();
-        // Navigate to login screen
-        if (mounted) {
-          Navigator.of(context).pushAndRemoveUntil(
-            MaterialPageRoute(builder: (context) => const LoginScreen()),
-            (route) => false,
-          );
-        }
-      } else {
-        // Normal logout
-        context.read<DeviceProvider>().clear();
-        await context.read<AuthProvider>().signOut();
-      }
-    }
+    return list;
   }
 
   @override
@@ -172,170 +99,166 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
           children: [
             const Text('Devices'),
             if (_isOfflineMode) ...[
-              const SizedBox(width: 8),
-              Chip(
-                avatar: const Icon(Icons.wifi_off_rounded, size: 16),
-                label: const Text('Offline', style: TextStyle(fontSize: 12)),
-                visualDensity: VisualDensity.compact,
-                backgroundColor: Theme.of(context).colorScheme.secondaryContainer,
-              ),
+              const SizedBox(width: 10),
+              Text('Offline', style: Theme.of(context).textTheme.bodySmall),
             ],
           ],
         ),
-        leading: Builder(
-          builder: (context) => IconButton(
-            icon: const Icon(Icons.menu),
-            onPressed: () => Scaffold.of(context).openDrawer(),
-            tooltip: 'Device Management',
-          ),
-        ),
         actions: [
-          // Project filter (only useful with devices from several projects)
-          Consumer<DeviceProvider>(
-              builder: (context, deviceProvider, child) {
-                if (deviceProvider.projects.length < 2) return const SizedBox.shrink();
-                return IconButton(
-                  icon: Badge(
-                    isLabelVisible: deviceProvider.selectedProjectId != null,
-                    child: const Icon(Icons.filter_list),
-                  ),
-                  onPressed: _showProjectFilter,
-                );
-              },
-            ),
           IconButton(
-            icon: const Icon(Icons.logout),
-            onPressed: _handleLogout,
+            icon: const Icon(Icons.settings_outlined),
+            tooltip: 'Settings',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => AppSettingsScreen(offlineMode: _isOfflineMode)),
+            ),
           ),
+          const SizedBox(width: 4),
         ],
       ),
-      drawer: const DeviceSidebar(),
       body: Consumer<DeviceProvider>(
-        builder: (context, deviceProvider, child) {
-          // Loading state
-          if (deviceProvider.isLoading && deviceProvider.devices.isEmpty) {
-            return const LoadingWidget(message: 'Loading devices...');
+        builder: (context, provider, _) {
+          if (provider.isLoading && provider.allDevices.isEmpty) {
+            return const Loading(message: 'Loading devices');
           }
-
-          // Error state
-          if (deviceProvider.error != null && deviceProvider.devices.isEmpty) {
-            return ErrorDisplayWidget(
-              message: deviceProvider.error!,
-              onRetry: () => deviceProvider.fetchDevices(),
+          if (provider.error != null && provider.allDevices.isEmpty) {
+            return EmptyState(
+              icon: Icons.cloud_off_outlined,
+              title: 'Could not load devices',
+              message: provider.error,
+              action: FilledButton(onPressed: () => provider.fetchDevices(), child: const Text('Try again')),
             );
           }
-
-          // Empty state
-          if (deviceProvider.devices.isEmpty) {
-            return Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
+          if (provider.allDevices.isEmpty) {
+            return RefreshIndicator(
+              onRefresh: _refresh,
+              child: ListView(
                 children: [
-                  Icon(
-                    Icons.devices_other,
-                    size: 64,
-                    color: Theme.of(context).colorScheme.outline,
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'No devices found',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    deviceProvider.selectedProjectId != null
-                        ? 'Try changing the project filter'
-                        : 'Pull down to refresh',
-                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                  ),
-                  const SizedBox(height: 24),
-                  FilledButton.icon(
-                    onPressed: _handleRefresh,
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Refresh'),
+                  SizedBox(height: MediaQuery.of(context).size.height * 0.2),
+                  EmptyState(
+                    icon: Icons.devices_other_outlined,
+                    title: 'No devices yet',
+                    message: 'Add a device with its Device ID, or pull down to refresh.',
+                    action: FilledButton.icon(
+                      onPressed: () =>
+                          Navigator.push(context, MaterialPageRoute(builder: (_) => const AddDeviceScreen())),
+                      icon: const Icon(Icons.add),
+                      label: const Text('Add device'),
+                    ),
                   ),
                 ],
               ),
             );
           }
 
-          // Device list
+          final devices = _visible(provider.devices);
           return RefreshIndicator(
-            onRefresh: _handleRefresh,
-            child: Column(
+            onRefresh: _refresh,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
               children: [
-                // Filter info
-                if (deviceProvider.selectedProjectId != null)
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    color: Theme.of(context).colorScheme.secondaryContainer,
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.filter_list,
-                          size: 16,
-                          color: Theme.of(context).colorScheme.onSecondaryContainer,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Filtered by: ${deviceProvider.projects[deviceProvider.selectedProjectId]}',
-                            style: TextStyle(
-                              color:
-                                  Theme.of(context).colorScheme.onSecondaryContainer,
-                            ),
+                TextField(
+                  controller: _search,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    hintText: 'Search by name or ID',
+                    prefixIcon: const Icon(Icons.search, size: 20),
+                    suffixIcon: _search.text.isEmpty
+                        ? null
+                        : IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            tooltip: 'Clear',
+                            onPressed: () => setState(_search.clear),
                           ),
-                        ),
-                        TextButton(
-                          onPressed: deviceProvider.clearProjectFilter,
-                          child: const Text('Clear'),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                // Device list
-                Expanded(
-                  child: ListView.builder(
-                    itemCount: deviceProvider.devices.length,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    itemBuilder: (context, index) {
-                      final device = deviceProvider.devices[index];
-                      return DeviceCard(
-                        device: device,
-                        onTap: () {
-                          // Set the selected device before navigating
-                          deviceProvider.setSelectedDevice(device);
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (context) => const WaterTankControlScreen(),
-                            ),
-                          ).then((_) => deviceProvider.clearSelectedDevice());
-                        },
-                      );
-                    },
                   ),
                 ),
+                const SizedBox(height: 10),
+                _filters(provider),
+                const SizedBox(height: 12),
+                if (provider.error != null) ...[
+                  Notice(provider.error!, tone: NoticeTone.error),
+                  const SizedBox(height: 12),
+                ],
+                if (devices.isEmpty)
+                  const EmptyState(
+                    icon: Icons.search_off,
+                    title: 'No matching devices',
+                    message: 'Try another search or project.',
+                  )
+                else
+                  Group(children: devices.map(_row).toList()),
               ],
             ),
           );
         },
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (context) => const AddDeviceScreen(),
-            ),
-          );
-        },
-        icon: const Icon(Icons.add),
-        label: const Text('Add Device'),
+      floatingActionButton: FloatingActionButton(
+        tooltip: 'Add device',
+        onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const AddDeviceScreen())),
+        child: const Icon(Icons.add),
       ),
+    );
+  }
+
+  /// Sort menu plus one chip per project (only when there are 2+ projects)
+  Widget _filters(DeviceProvider provider) {
+    final projects = provider.projects;
+    const sortLabels = {_Sort.name: 'Name', _Sort.status: 'Online first', _Sort.lastSeen: 'Last seen'};
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          PopupMenuButton<_Sort>(
+            initialValue: _sort,
+            onSelected: (s) => setState(() => _sort = s),
+            itemBuilder: (_) =>
+                _Sort.values.map((s) => PopupMenuItem(value: s, child: Text(sortLabels[s]!))).toList(),
+            child: Chip(
+              avatar: const Icon(Icons.swap_vert, size: 16),
+              label: Text('Sort: ${sortLabels[_sort]}'),
+            ),
+          ),
+          if (projects.length >= 2) ...[
+            const SizedBox(width: 8),
+            ChoiceChip(
+              label: const Text('All projects'),
+              selected: provider.selectedProjectId == null,
+              onSelected: (_) => provider.clearProjectFilter(),
+            ),
+            ...projects.entries.map((e) => Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: ChoiceChip(
+                    label: Text(e.value),
+                    selected: provider.selectedProjectId == e.key,
+                    onSelected: (_) => provider.setProjectFilter(e.key),
+                  ),
+                )),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _row(Device device) {
+    final subtitle = [
+      if (device.projectName != null) device.projectName!,
+      device.isOnline ? 'Online' : 'Last seen ${device.lastSeenText.toLowerCase()}',
+    ].join(' · ');
+
+    return ListTile(
+      contentPadding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
+      leading: StatusDot(deviceStatusColor(device), size: 10),
+      minLeadingWidth: 10,
+      title: Text(device.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w500)),
+      subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: IconButton(
+        icon: const Icon(Icons.more_horiz),
+        tooltip: 'Device settings',
+        onPressed: () => _openSettings(device),
+      ),
+      onTap: () => _openDevice(device),
+      onLongPress: () => _openSettings(device),
     );
   }
 }
