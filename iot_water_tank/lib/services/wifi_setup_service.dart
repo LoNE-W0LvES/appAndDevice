@@ -10,8 +10,10 @@ import 'local_access_service.dart';
 /// Network screen, the QR sticker, or the website).
 ///
 /// New firmware (IoTMQTT): GET /status (open), then GET /pair for a token,
-/// then GET /scanWifi (202 while scanning) and POST /save {ssid, password}.
+/// then GET /scanWifi (202 while scanning) and POST /wifi {ssid, password}.
 /// Old firmware: /<deviceId>/status, /<deviceId>/scanWifi, /<deviceId>/save.
+/// Local GET data is raw {key: {value, lastModified}}; the {success, data}
+/// wrapper is only parsed for old firmware.
 ///
 /// Only the WiFi name and password are sent. Never the server login.
 class WiFiSetupService {
@@ -94,43 +96,45 @@ class WiFiSetupService {
   }
 
   /// Save WiFi to the device. It restarts and joins the network.
+  /// New firmware: POST /wifi {ssid, password} (POST /save is disabled there).
+  /// Old firmware: POST /<deviceId>/save, used when /wifi answers 404.
   Future<WiFiSetupResponse> saveWiFiCredentials({
     required String ssid,
     required String password,
   }) async {
+    final body = {'ssid': ssid, 'password': password};
     try {
-      final response = await _local.request(
-        apHost,
-        _deviceId,
-        'POST',
-        'save',
-        bare: _newFirmware,
-        data: {'ssid': ssid, 'password': password},
-      );
-      if (response.statusCode == 200) {
-        final data = response.data;
-        if (data is Map) {
-          final parsed = WiFiSetupResponse.fromJson(Map<String, dynamic>.from(data));
-          // Some firmware answers {ok:true} or {} instead of {success:true}
-          if (parsed.success || !data.containsKey('success')) {
-            return const WiFiSetupResponse(success: true, message: 'Saved. The device is restarting.');
-          }
-          return parsed;
-        }
-        return const WiFiSetupResponse(success: true, message: 'Saved. The device is restarting.');
+      var response = _newFirmware
+          ? await _local.request(apHost, _deviceId, 'POST', 'wifi', bare: true, data: body)
+          : null;
+      if (response == null || response.statusCode == 404) {
+        response = await _local.request(apHost, _deviceId, 'POST', 'save', data: body);
       }
-      final data = response.data;
-      throw ApiException(
-        message: data is Map ? (data['message'] ?? data['error'] ?? 'Save failed').toString() : 'Save failed',
-        statusCode: response.statusCode,
-      );
+      return _parseAck(response);
     } on DioException catch (e) {
-      // The device may restart before answering: treat a dropped connection as saved
+      // The device restarts after saving: a dropped connection counts as success
       if (e.type == DioExceptionType.receiveTimeout || e.type == DioExceptionType.connectionError) {
         return const WiFiSetupResponse(success: true, message: 'Sent. The device is restarting.');
       }
       throw _handleDioException(e);
     }
+  }
+
+  /// Acknowledging POSTs answer {success: bool, message?}.
+  /// success:false or HTTP 400 is a failure; show the device's message.
+  WiFiSetupResponse _parseAck(Response response) {
+    final data = response.data;
+    final message = data is Map ? data['message']?.toString() : null;
+    if (response.statusCode == 200) {
+      if (data is Map && data['success'] == false) {
+        return WiFiSetupResponse(success: false, message: message ?? 'The device rejected the settings');
+      }
+      return WiFiSetupResponse(success: true, message: message ?? 'Saved. The device is restarting.');
+    }
+    throw ApiException(
+      message: message ?? (data is Map ? data['error']?.toString() : null) ?? 'Save failed (${response.statusCode})',
+      statusCode: response.statusCode,
+    );
   }
 
   ApiException _handleDioException(DioException e) {
