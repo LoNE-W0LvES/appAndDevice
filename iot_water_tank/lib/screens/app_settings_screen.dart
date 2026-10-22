@@ -4,9 +4,7 @@ import '../config/app_config.dart';
 import '../providers/auth_provider.dart';
 import '../providers/device_provider.dart';
 import '../providers/theme_provider.dart' as app_theme;
-import '../services/offline_mode_service.dart';
 import '../widgets/ui.dart';
-import 'login_screen.dart';
 import 'qr_scan_screen.dart';
 
 /// App-wide settings: theme, scanned QR devices, sign out / leave offline mode.
@@ -24,20 +22,13 @@ class AppSettingsScreen extends StatelessWidget {
     );
     if (!ok || !context.mounted) return;
 
+    // Back to the root screen, which then shows sign-in
+    context.read<DeviceProvider>().clear();
+    final auth = context.read<AuthProvider>();
+    Navigator.of(context).popUntil((route) => route.isFirst);
     if (offlineMode) {
-      final service = OfflineModeService();
-      await service.initialize();
-      await service.disableOfflineMode();
-      if (context.mounted) {
-        Navigator.of(context).pushAndRemoveUntil(
-          MaterialPageRoute(builder: (_) => const LoginScreen()),
-          (route) => false,
-        );
-      }
+      await auth.leaveOfflineMode();
     } else {
-      context.read<DeviceProvider>().clear();
-      final auth = context.read<AuthProvider>();
-      Navigator.of(context).popUntil((route) => route.isFirst);
       await auth.signOut();
     }
   }

@@ -2,9 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../config/app_config.dart';
 import '../providers/auth_provider.dart';
-import '../services/offline_mode_service.dart';
 import '../widgets/ui.dart';
-import 'device_list_screen.dart';
 import 'qr_scan_screen.dart';
 import 'signup_screen.dart';
 
@@ -38,8 +36,19 @@ class _LoginScreenState extends State<LoginScreen> {
       password: _password.text,
       keepLoggedIn: _keepLoggedIn,
     );
-    // On success the app switches to the device list by itself
-    if (!ok && mounted && auth.twoFactorPending) await _twoFactorDialog();
+    if (!mounted) return;
+    if (ok) {
+      _goHome();
+    } else if (auth.twoFactorPending) {
+      await _twoFactorDialog();
+      if (mounted && auth.isAuthenticated) _goHome();
+    }
+  }
+
+  /// The root screen shows the device list once signed in or offline.
+  /// Drop anything stacked on top of it.
+  void _goHome() {
+    Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
   /// Ask for the 2FA code: emailed code by default, or an authenticator app
@@ -122,14 +131,8 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _useOffline() async {
-    final auth = context.read<AuthProvider>();
-    final offline = OfflineModeService();
-    await offline.initialize();
-    await offline.enableOfflineMode();
-    await auth.signOut(keepDeviceTokens: true);
-    if (mounted) {
-      Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const DeviceListScreen()));
-    }
+    await context.read<AuthProvider>().enterOfflineMode();
+    if (mounted) _goHome();
   }
 
   @override

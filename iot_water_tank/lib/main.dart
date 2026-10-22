@@ -86,21 +86,32 @@ class MyApp extends StatelessWidget {
   }
 }
 
-/// Wrapper to handle authentication state
-class AuthWrapper extends StatelessWidget {
+/// Root screen: sign-in, or the device list when signed in or offline.
+/// Screens change the auth state; they never replace this root themselves.
+class AuthWrapper extends StatefulWidget {
   const AuthWrapper({super.key});
+
+  @override
+  State<AuthWrapper> createState() => _AuthWrapperState();
+}
+
+class _AuthWrapperState extends State<AuthWrapper> {
+  bool? _wasHome;
 
   @override
   Widget build(BuildContext context) {
     return Consumer<AuthProvider>(
       builder: (context, authProvider, child) {
-        // Show login screen if not authenticated
-        if (!authProvider.isAuthenticated) {
-          return const LoginScreen();
+        final home = authProvider.isAuthenticated || authProvider.offlineMode;
+        // Signed out (or session expired) while deeper in the app:
+        // close the screens on top so the sign-in screen is visible.
+        if (_wasHome == true && !home) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
+          });
         }
-
-        // Show device list if authenticated
-        return const DeviceListScreen();
+        _wasHome = home;
+        return home ? const DeviceListScreen() : const LoginScreen();
       },
     );
   }

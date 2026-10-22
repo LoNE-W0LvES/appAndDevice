@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../services/api_client.dart';
 import '../services/auth_service.dart';
+import '../services/offline_mode_service.dart';
 import '../utils/api_exception.dart';
 
 /// Provider for authentication state management
@@ -10,7 +11,11 @@ class AuthProvider with ChangeNotifier {
   bool _isAuthenticated = false;
   bool _isLoading = false;
   bool _twoFactorPending = false;
+  bool _offlineMode = false;
   String? _error;
+
+  /// Using the app without an account (devices reached on the local network)
+  bool get offlineMode => _offlineMode;
 
   bool get isAuthenticated => _isAuthenticated;
   bool get isLoading => _isLoading;
@@ -27,6 +32,7 @@ class AuthProvider with ChangeNotifier {
       // Session expired or revoked on a signed-in request: back to login
       ApiClient().onUnauthorized = _onSessionExpired;
       _isAuthenticated = await _authService.isLoggedIn();
+      _offlineMode = !_isAuthenticated && await OfflineModeService().isOfflineModeEnabled();
       _setError(null);
     } catch (e) {
       _setError('Failed to initialize authentication');
@@ -73,6 +79,7 @@ class AuthProvider with ChangeNotifier {
         _setLoading(false);
         return false;
       }
+      await _leaveOfflineFlag();
       _isAuthenticated = true;
       _setLoading(false);
       return true;
@@ -102,6 +109,7 @@ class AuthProvider with ChangeNotifier {
     try {
       await _authService.verifyTwoFactor(code: code, authenticatorApp: authenticatorApp);
       _twoFactorPending = false;
+      await _leaveOfflineFlag();
       _isAuthenticated = true;
       _setLoading(false);
       return true;
@@ -132,6 +140,7 @@ class AuthProvider with ChangeNotifier {
 
     try {
       await _authService.signUp(email: email, password: password, name: name);
+      await _leaveOfflineFlag();
       _isAuthenticated = true;
       _setLoading(false);
       return true;
@@ -157,6 +166,27 @@ class AuthProvider with ChangeNotifier {
     } finally {
       _setLoading(false);
     }
+  }
+
+  /// Use the app without an account. Signs out but keeps local device tokens.
+  Future<void> enterOfflineMode() async {
+    await OfflineModeService().enableOfflineMode();
+    await signOut(keepDeviceTokens: true);
+    _offlineMode = true;
+    notifyListeners();
+  }
+
+  /// Leave offline mode and go back to the sign-in screen
+  Future<void> leaveOfflineMode() async {
+    await OfflineModeService().disableOfflineMode();
+    _offlineMode = false;
+    notifyListeners();
+  }
+
+  Future<void> _leaveOfflineFlag() async {
+    if (!_offlineMode && !await OfflineModeService().isOfflineModeEnabled()) return;
+    await OfflineModeService().disableOfflineMode();
+    _offlineMode = false;
   }
 
   /// Clear error message
