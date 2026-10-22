@@ -60,6 +60,19 @@ class Device extends Equatable {
       deviceConfigJson.forEach((key, value) {
         if (value is Map<String, dynamic>) {
           config[key] = DeviceConfigParameter.fromJson(key, value);
+        } else if (value != null) {
+          // Handle raw values (just numbers, strings, or booleans)
+          // Create a DeviceConfigParameter with inferred type and key as label
+          final type = value is num ? 'number' : (value is bool ? 'boolean' : 'string');
+          // Generate human-readable label from key (e.g., "upperThreshold" -> "Upper Threshold")
+          final label = _keyToLabel(key);
+          config[key] = DeviceConfigParameter(
+            key: key,
+            label: label,
+            type: type,
+            value: value,
+            defaultValue: value,
+          );
         }
       });
     }
@@ -71,6 +84,14 @@ class Device extends Equatable {
       controlDataJson.forEach((key, value) {
         if (value is Map<String, dynamic>) {
           controls[key] = ControlData.fromJson(key, value);
+        } else if (value != null) {
+          // Handle raw values (just booleans, numbers, or strings)
+          final type = value is bool ? 'boolean' : (value is num ? 'number' : 'string');
+          controls[key] = ControlData(
+            key: key,
+            type: type,
+            value: value,
+          );
         }
       });
     }
@@ -223,6 +244,25 @@ class Device extends Equatable {
     return '${difference.inDays}d ago';
   }
 
+  /// Get effective local address (defaults to device-specific mDNS hostname if not set)
+  String get effectiveLocalAddress {
+    if (localIp != null && localIp!.isNotEmpty) {
+      return localIp!;
+    }
+    // Construct mDNS hostname from device ID: wt001-DEV-02.local
+    // Extract the device identifier (everything before the MongoDB ObjectID part)
+    // deviceId format: "wt001-DEV-02-690e6a9d092433c0acfb9178"
+    // mDNS hostname: "wt001-DEV-02.local"
+    final parts = deviceId.split('-');
+    if (parts.length >= 3) {
+      // Take first 3 parts: wt001-DEV-02
+      final hostname = '${parts[0]}-${parts[1]}-${parts[2]}.local';
+      return hostname;
+    }
+    // Fallback if device ID format is unexpected
+    return '$deviceId.local';
+  }
+
   /// Create a copy with updated fields
   Device copyWith({
     String? id,
@@ -278,4 +318,31 @@ class Device extends Equatable {
 
   @override
   String toString() => 'Device(id: $id, name: $name, deviceId: $deviceId)';
+}
+
+/// Convert camelCase or snake_case key to human-readable label
+/// Examples:
+///   "upperThreshold" -> "Upper Threshold"
+///   "tank_height" -> "Tank Height"
+///   "UsedTotal" -> "Used Total"
+String _keyToLabel(String key) {
+  // Handle snake_case
+  if (key.contains('_')) {
+    return key
+        .split('_')
+        .map((word) => word.isEmpty ? '' : '${word[0].toUpperCase()}${word.substring(1)}')
+        .join(' ');
+  }
+
+  // Handle camelCase and PascalCase
+  final buffer = StringBuffer();
+  for (int i = 0; i < key.length; i++) {
+    final char = key[i];
+    if (i > 0 && char.toUpperCase() == char && char.toLowerCase() != char) {
+      // Uppercase letter - add space before it
+      buffer.write(' ');
+    }
+    buffer.write(i == 0 ? char.toUpperCase() : char);
+  }
+  return buffer.toString();
 }

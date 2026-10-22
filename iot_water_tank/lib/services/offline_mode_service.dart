@@ -51,9 +51,7 @@ class OfflineModeService {
   /// Check if offline mode is enabled
   Future<bool> isOfflineModeEnabled() async {
     _prefs ??= await SharedPreferences.getInstance();
-    final isOffline = _prefs?.getBool(AppConfig.offlineModeKey) ?? false;
-    AppConfig.offlineLog('Offline mode is ${isOffline ? "enabled" : "disabled"}');
-    return isOffline;
+    return _prefs?.getBool(AppConfig.offlineModeKey) ?? false;
   }
 
   /// Enable offline mode and clear all credentials

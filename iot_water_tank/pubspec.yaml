@@ -18,6 +18,7 @@ dependencies:
   cookie_jar: ^4.0.8
   dio_cookie_manager: ^3.1.1
   connectivity_plus: ^5.0.2
+  mqtt_client: ^10.0.0
 
   # Local Storage
   shared_preferences: ^2.2.2
@@ -29,6 +30,7 @@ dependencies:
   # Utilities
   intl: ^0.19.0
   equatable: ^2.0.5
+  nsd: ^4.0.3
 
 dev_dependencies:
   flutter_test:

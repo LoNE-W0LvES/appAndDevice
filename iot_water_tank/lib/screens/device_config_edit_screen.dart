@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../models/device.dart';
 import '../models/device_config_parameter.dart';
 import '../providers/device_provider.dart';
+import '../providers/mqtt_provider.dart';
 import '../services/device_service.dart';
 import '../services/offline_device_service.dart';
 import '../services/offline_mode_service.dart';
@@ -88,7 +89,7 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
     try {
       // Log configuration being saved
       AppConfig.configLog('=== SAVING DEVICE CONFIGURATION ===');
-      AppConfig.configLog('Device ID: ${widget.device.id}');
+      AppConfig.configLog('Device ID: ${widget.device.deviceId}');
       AppConfig.configLog('Device Name: ${widget.device.name}');
       AppConfig.configLog('Changed Fields: ${_changedFields.length}');
       AppConfig.configLog('Total Fields: ${_modifiedConfig.length}');
@@ -107,26 +108,65 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
       }
       AppConfig.configLog('===================================');
 
+      // Check if MQTT is connected - use MQTT for instant config updates
+      final mqttProvider = context.read<MqttProvider>();
+      if (mqttProvider.isConnected) {
+        AppConfig.configLog('MQTT connected - publishing config update via MQTT');
+
+        // Convert config to simple key-value map for MQTT
+        final configValues = <String, dynamic>{};
+        _modifiedConfig.forEach((key, param) {
+          configValues[key] = param.value;
+        });
+
+        // Publish config via MQTT (instant delivery to device)
+        mqttProvider.updateConfig(configValues);
+
+        if (!mounted) return;
+
+        // Update provider with new config (optimistic update)
+        final updatedDevice = widget.device.copyWith(deviceConfig: _modifiedConfig);
+        context.read<DeviceProvider>().setSelectedDevice(updatedDevice);
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Configuration sent via MQTT. ${_changedFields.length} parameter(s) updated.',
+            ),
+            backgroundColor: Colors.green,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+
+        if (mounted) {
+          Navigator.pop(context);
+        }
+        return; // Exit early - MQTT handled the update
+      }
+
+      // MQTT not connected - fall back to REST/local webserver
+      AppConfig.configLog('MQTT not connected - using REST/local fallback');
+
       // Check if offline mode is enabled
       final isOffline = await _offlineModeService.isOfflineModeEnabled();
-      final localIp = widget.device.localIp;
+      // Get effective local address (defaults to watertank.local)
+      final localAddress = widget.device.effectiveLocalAddress;
 
       // Track what was updated
       bool localUpdated = false;
       bool serverUpdated = false;
-      bool deviceExistsLocally = false;
+      String? actualDeviceIp;
 
-      // Check if device exists locally (if we have local IP)
-      if (localIp != null && localIp.isNotEmpty) {
-        deviceExistsLocally = await _checkDeviceLocalStatus(localIp);
-        AppConfig.configLog('Device exists locally: $deviceExistsLocally');
-      }
+      // Check if device exists locally (returns actual IP if reachable, null if not)
+      actualDeviceIp = await _checkDeviceLocalStatus(localAddress);
+      final deviceExistsLocally = actualDeviceIp != null;
+      AppConfig.configLog('Device exists locally: $deviceExistsLocally ${actualDeviceIp != null ? "at $actualDeviceIp" : ""}');
 
       // OFFLINE MODE: Only update local device
       if (isOffline) {
         if (!deviceExistsLocally) {
           throw ApiException(
-            message: 'Device not reachable locally. Please check device IP and connection.',
+            message: 'Device not reachable locally. Please check device address and connection.',
           );
         }
 
@@ -134,7 +174,7 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
         await _offlineDeviceService.updateDeviceConfig(
           widget.device.deviceId,
           _modifiedConfig,  // Send ALL fields
-          localIp: localIp,
+          localIp: actualDeviceIp!,  // Use the actual IP that worked
         );
         localUpdated = true;
 
@@ -153,7 +193,7 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
             await _offlineDeviceService.updateDeviceConfig(
               widget.device.deviceId,
               _modifiedConfig,  // Send ALL fields
-              localIp: localIp,
+              localIp: actualDeviceIp!,  // Use the actual IP that worked
             );
             localUpdated = true;
 
@@ -161,8 +201,9 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
 
             // Check if we got a new IP from config and update it
             final newIp = _modifiedConfig['ip_address']?.value?.toString();
-            if (newIp != null && newIp.isNotEmpty && newIp != localIp) {
-              AppConfig.configLog('Updating device local IP: $localIp → $newIp');
+            final currentIp = widget.device.localIp;
+            if (newIp != null && newIp.isNotEmpty && newIp != currentIp) {
+              AppConfig.configLog('Updating device local IP: $currentIp → $newIp');
               final updatedDevice = widget.device.copyWith(
                 deviceConfig: _modifiedConfig,
                 localIp: newIp,
@@ -177,7 +218,7 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
             // If local update fails, fall back to server
             AppConfig.configLog('Falling back to server update...');
             final updatedDevice = await _deviceService.updateDeviceConfig(
-              widget.device.id,
+              widget.device.deviceId,  // Use full deviceId, not short id
               _modifiedConfig,  // Send ALL fields
             );
             serverUpdated = true;
@@ -188,7 +229,7 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
         else {
           AppConfig.configLog('Online mode: Device not found locally, updating server');
           final updatedDevice = await _deviceService.updateDeviceConfig(
-            widget.device.id,
+            widget.device.deviceId,  // Use full deviceId, not short id
             _modifiedConfig,  // Send ALL fields
           );
           serverUpdated = true;
@@ -250,21 +291,38 @@ class _DeviceConfigEditScreenState extends State<DeviceConfigEditScreen> {
     }
   }
 
-  /// Check if device exists locally by checking status endpoint
-  Future<bool> _checkDeviceLocalStatus(String localIp) async {
+  /// Check if device exists locally by checking config endpoint
+  /// Returns the actual IP address that worked (normal IP or AP mode IP)
+  Future<String?> _checkDeviceLocalStatus(String localIp) async {
+    // For regular network connections, just check if we can fetch device data
+    // The /status endpoint is primarily for AP mode (192.168.4.1)
     try {
-      final url = 'http://$localIp/${widget.device.deviceId}/status';
-      final response = await _offlineDeviceService.checkDeviceStatus(localIp, widget.device.deviceId);
+      AppConfig.configLog('Checking device reachability at: $localIp');
+      // Try to fetch device data to verify it's reachable
+      await _offlineDeviceService.getDeviceLiveData(widget.device.deviceId, localIp: localIp);
+      AppConfig.configLog('✅ Device reachable at: $localIp');
+      return localIp;
+    } catch (e) {
+      AppConfig.configLog('Device not reachable at regular address ($localIp): $e');
+    }
+
+    // Try AP mode address (192.168.4.1) as fallback - use /status endpoint for AP mode
+    const apModeIp = '192.168.4.1';
+    try {
+      AppConfig.configLog('Trying AP mode address: $apModeIp');
+      final response = await _offlineDeviceService.checkDeviceStatus(apModeIp, widget.device.deviceId);
 
       // Check if status is "ready" and deviceId matches
       if (response['status'] == 'ready' && response['deviceId'] == widget.device.deviceId) {
-        return true;
+        AppConfig.configLog('✅ Device reachable in AP mode at: $apModeIp');
+        return apModeIp;
       }
-      return false;
     } catch (e) {
-      AppConfig.configLog('Device status check failed: $e');
-      return false;
+      AppConfig.configLog('Device not reachable in AP mode ($apModeIp): $e');
     }
+
+    // Device not reachable at either address
+    return null;
   }
 
   /// Handle device removal

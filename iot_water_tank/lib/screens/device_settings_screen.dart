@@ -37,6 +37,10 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   static final _ipRegex = RegExp(
     r'^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$',
   );
+  // mDNS hostname validation regex (e.g., watertank.local)
+  static final _hostnameRegex = RegExp(
+    r'^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.local$',
+  );
 
   @override
   void initState() {
@@ -189,11 +193,11 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   Future<void> _saveIpAddress() async {
     final newIp = _ipController.text.trim();
 
-    // Validate IP if not empty
-    if (newIp.isNotEmpty && !_ipRegex.hasMatch(newIp)) {
+    // Validate IP/hostname if not empty
+    if (newIp.isNotEmpty && !_ipRegex.hasMatch(newIp) && !_hostnameRegex.hasMatch(newIp)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Invalid IP address format'),
+          content: Text('Invalid IP address or hostname format'),
           backgroundColor: Colors.red,
         ),
       );
@@ -213,7 +217,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Device IP address updated'),
+            content: Text('Device address updated'),
             backgroundColor: Colors.green,
           ),
         );
@@ -222,7 +226,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Failed to update IP address'),
+            content: Text('Failed to update device address'),
             backgroundColor: Colors.red,
           ),
         );
@@ -299,9 +303,8 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                       ),
                       const Divider(height: 24),
 
-                      // Local IP Address (Editable in offline mode)
-                      if (_isOfflineMode) ...[
-                        Row(
+                      // Local Device Address (Always shown - used for fast local connections)
+                      Row(
                           children: [
                             Icon(
                               Icons.router,
@@ -314,7 +317,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    'Local IP Address',
+                                    'Device Address',
                                     style: textTheme.bodySmall?.copyWith(
                                       color: colorScheme.onSurfaceVariant,
                                     ),
@@ -326,9 +329,8 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                                         Expanded(
                                           child: TextField(
                                             controller: _ipController,
-                                            keyboardType: TextInputType.number,
                                             decoration: InputDecoration(
-                                              hintText: '192.168.1.100',
+                                              hintText: '192.168.1.100 or custom.local',
                                               isDense: true,
                                               contentPadding: const EdgeInsets.symmetric(
                                                 horizontal: 8,
@@ -365,12 +367,15 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                                           child: Text(
                                             widget.device.localIp?.isNotEmpty == true
                                                 ? widget.device.localIp!
-                                                : 'Not set (configure after WiFi setup)',
+                                                : '${widget.device.effectiveLocalAddress} (auto)',
                                             style: textTheme.bodyMedium?.copyWith(
                                               fontWeight: FontWeight.w500,
                                               color: widget.device.localIp?.isNotEmpty == true
                                                   ? null
-                                                  : colorScheme.onSurfaceVariant.withOpacity(0.6),
+                                                  : colorScheme.onSurfaceVariant.withOpacity(0.8),
+                                              fontStyle: widget.device.localIp?.isNotEmpty == true
+                                                  ? null
+                                                  : FontStyle.italic,
                                             ),
                                           ),
                                         ),
@@ -389,8 +394,7 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
                             ),
                           ],
                         ),
-                        const Divider(height: 24),
-                      ],
+                      const Divider(height: 24),
 
                       // Project Name
                       if (widget.device.projectName != null) ...[

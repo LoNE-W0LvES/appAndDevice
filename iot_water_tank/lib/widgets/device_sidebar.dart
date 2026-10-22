@@ -2,11 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/device.dart';
 import '../providers/device_provider.dart';
-import '../providers/timestamp_provider.dart';
 import '../screens/water_tank_control_screen.dart';
 import '../screens/device_settings_screen.dart';
 import '../screens/add_device_screen.dart';
-import 'package:intl/intl.dart';
 
 class DeviceSidebar extends StatefulWidget {
   const DeviceSidebar({Key? key}) : super(key: key);
@@ -315,31 +313,7 @@ class DeviceCardSidebar extends StatelessWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
-    return Consumer<TimestampProvider>(
-      builder: (context, timestampProvider, child) {
-        // Format synced timestamp
-        String? syncedTime;
-        String? syncSource;
-
-        if (timestampProvider.lastSyncSource == 'server' &&
-            timestampProvider.lastServerSync != null) {
-          final timestamp = DateTime.fromMillisecondsSinceEpoch(
-            timestampProvider.lastServerSync!.serverTime,
-          );
-          syncedTime = DateFormat('HH:mm:ss').format(timestamp);
-          syncSource = 'Server';
-        } else if (timestampProvider.lastSyncSource == 'device' &&
-                   timestampProvider.lastDeviceSync != null) {
-          final timestamp = DateTime.fromMillisecondsSinceEpoch(
-            timestampProvider.lastDeviceSync!.timestamp,
-          );
-          syncedTime = DateFormat('HH:mm:ss').format(timestamp);
-          syncSource = timestampProvider.lastDeviceSync!.source == 'server'
-              ? 'Device (synced)'
-              : 'Device (local)';
-        }
-
-        return Container(
+    return Container(
           margin: const EdgeInsets.only(bottom: 6),
           decoration: BoxDecoration(
             color: isDark ? const Color(0xFF1F2937) : Colors.white,
@@ -393,30 +367,6 @@ class DeviceCardSidebar extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                        if (syncedTime != null && syncSource != null) ...[
-                          const SizedBox(height: 2),
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.access_time,
-                                size: 10,
-                                color: isDark ? const Color(0xFF6B7280) : const Color(0xFF9CA3AF),
-                              ),
-                              const SizedBox(width: 4),
-                              Expanded(
-                                child: Text(
-                                  '$syncedTime • $syncSource',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: isDark ? const Color(0xFF6B7280) : const Color(0xFF9CA3AF),
-                                    fontSize: 10,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
                       ],
                     ),
                   ),
@@ -445,7 +395,5 @@ class DeviceCardSidebar extends StatelessWidget {
             ),
           ),
         );
-      },
-    );
   }
 }

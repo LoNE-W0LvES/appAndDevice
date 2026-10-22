@@ -47,15 +47,26 @@ class ControlData extends Equatable {
       }
     }
 
+    // Determine type - use provided type or infer from value
+    final value = json['value'];
+    String type = json['type'] as String? ?? _inferTypeFromValue(value);
+
     return ControlData(
       key: key,
       label: json['label'] as String? ?? key,
-      type: json['type'] as String,
-      value: json['value'],
+      type: type,
+      value: value,
       defaultValue: json['defaultValue'] ?? json['value'],
       lastModified: lastModified,
       system: json['system'] as bool? ?? false,
     );
+  }
+
+  /// Infer control type from value
+  static String _inferTypeFromValue(dynamic value) {
+    if (value is bool) return 'boolean';
+    if (value is num) return 'number';
+    return 'string';
   }
 
   /// Validate and fix timestamp (handle microseconds or invalid values)

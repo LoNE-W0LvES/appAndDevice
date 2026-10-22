@@ -35,6 +35,7 @@ class ApiClient {
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
+        'Origin': AppConfig.baseUrl, // Required by better-auth for mobile apps
       },
     ));
 
@@ -42,40 +43,26 @@ class ApiClient {
     _dio.interceptors.add(CookieManager(_cookieJar));
 
     // Add logging interceptor in debug mode
-    if (AppConfig.enableDebugMode) {
-      _dio.interceptors.add(LogInterceptor(
-        requestBody: true,
-        responseBody: true,
-        error: true,
+    if (AppConfig.enableDebugMode && AppConfig.logApiCalls) {
+      _dio.interceptors.add(InterceptorsWrapper(
+        onRequest: (options, handler) {
+          AppConfig.apiLog('>> ${options.method} ${options.path}');
+          if (options.data != null) {
+            AppConfig.apiLog('>> Body: ${options.data}');
+          }
+          handler.next(options);
+        },
+        onResponse: (response, handler) {
+          AppConfig.apiLog('<< ${response.statusCode} ${response.requestOptions.path}');
+          AppConfig.apiLog('<< Response: ${response.data}');
+          handler.next(response);
+        },
+        onError: (error, handler) {
+          AppConfig.errorLog('API ${error.response?.statusCode ?? 'ERR'} ${error.requestOptions.path}: ${error.message}');
+          handler.next(error);
+        },
       ));
     }
-
-    // Add response and error handling interceptor
-    _dio.interceptors.add(InterceptorsWrapper(
-      onRequest: (options, handler) {
-        print('[ApiClient] ${options.method} ${options.baseUrl}${options.path}');
-        if (options.queryParameters.isNotEmpty) {
-          print('[ApiClient] Query Parameters: ${options.queryParameters}');
-        }
-        if (options.data != null) {
-          print('[ApiClient] Request Data: ${options.data}');
-        }
-        handler.next(options);
-      },
-      onResponse: (response, handler) {
-        print('[ApiClient] Response ${response.statusCode} from ${response.requestOptions.path}');
-        print('[ApiClient] Response Data: ${response.data}');
-        handler.next(response);
-      },
-      onError: (error, handler) {
-        print('[ApiClient] API Error: ${error.message}');
-        if (error.response != null) {
-          print('[ApiClient] Error Status Code: ${error.response?.statusCode}');
-          print('[ApiClient] Error Response Data: ${error.response?.data}');
-        }
-        handler.next(error);
-      },
-    ));
 
     _initialized = true;
   }

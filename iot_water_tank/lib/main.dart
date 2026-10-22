@@ -6,6 +6,8 @@ import 'providers/offline_provider.dart';
 import 'providers/theme_provider.dart' as app_theme;
 import 'providers/wifi_setup_provider.dart';
 import 'providers/timestamp_provider.dart';
+import 'providers/mdns_provider.dart';
+import 'providers/mqtt_provider.dart';
 import 'screens/login_screen.dart';
 import 'screens/device_list_screen.dart';
 import 'config/app_config.dart';
@@ -21,11 +23,20 @@ void main() async {
   final themeProvider = app_theme.ThemeProvider();
   final wifiSetupProvider = WiFiSetupProvider();
   final timestampProvider = TimestampProvider();
+  final mdnsProvider = MdnsProvider();
+  final mqttProvider = MqttProvider();
 
   await authProvider.initialize();
   await deviceProvider.initialize();
   await offlineProvider.initialize();
   await themeProvider.initialize();
+
+  // Start mDNS discovery on app startup (runs in background)
+  // This discovers ESP32 devices and resolves their IP addresses
+  AppConfig.offlineLog('[App] Starting mDNS discovery...');
+  mdnsProvider.discoverDevices().then((_) {
+    AppConfig.offlineLog('[App] mDNS discovery complete');
+  });
 
   runApp(
     MultiProvider(
@@ -36,6 +47,8 @@ void main() async {
         ChangeNotifierProvider.value(value: themeProvider),
         ChangeNotifierProvider.value(value: wifiSetupProvider),
         ChangeNotifierProvider.value(value: timestampProvider),
+        ChangeNotifierProvider.value(value: mdnsProvider),
+        ChangeNotifierProvider.value(value: mqttProvider),
       ],
       child: const MyApp(),
     ),

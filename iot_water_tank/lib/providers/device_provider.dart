@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../models/device.dart';
 import '../models/control_data.dart';
@@ -16,6 +17,7 @@ class DeviceProvider with ChangeNotifier {
   bool _isLoading = false;
   String? _error;
   String? _selectedProjectId;
+  Timer? _autoRefreshTimer;
 
   List<Device> get devices => _selectedProjectId == null
       ? _devices
@@ -36,15 +38,53 @@ class DeviceProvider with ChangeNotifier {
     try {
       await _deviceService.initialize();
       await _offlineModeService.initialize();
+
+      // Start auto-refresh timer - polls devices every 5 seconds
+      _startAutoRefresh();
     } catch (e) {
       _setError('Failed to initialize device service');
     }
   }
 
+  /// Start automatic device list refresh
+  /// NOTE: This refreshes the DEVICE LIST, not real-time data
+  /// Real-time data comes from MQTT or the dashboard screen's own polling
+  /// Device list only needs refresh occasionally (e.g., to check online status)
+  void _startAutoRefresh() {
+    _autoRefreshTimer?.cancel(); // Cancel existing timer if any
+    // Refresh device list every 60 seconds (not 5 seconds!)
+    // This is just to update online/offline status in the sidebar
+    // The dashboard uses MQTT for real-time updates
+    _autoRefreshTimer = Timer.periodic(
+      const Duration(seconds: 60),
+      (timer) async {
+        // Only refresh if not currently loading and no device is selected
+        // When a device is selected, the dashboard handles its own updates
+        if (!_isLoading && _devices.isNotEmpty && _selectedDevice == null) {
+          await refreshDevices(silent: true);
+        }
+      },
+    );
+  }
+
+  /// Stop automatic device refresh
+  void stopAutoRefresh() {
+    _autoRefreshTimer?.cancel();
+    _autoRefreshTimer = null;
+  }
+
+  @override
+  void dispose() {
+    stopAutoRefresh();
+    super.dispose();
+  }
+
   /// Fetch all devices
-  Future<void> fetchDevices({bool assignedOnly = true}) async {
-    _setLoading(true);
-    _setError(null);
+  Future<void> fetchDevices({bool assignedOnly = true, bool silent = false}) async {
+    if (!silent) {
+      _setLoading(true);
+      _setError(null);
+    }
 
     try {
       // Check if offline mode is enabled
@@ -71,27 +111,34 @@ class DeviceProvider with ChangeNotifier {
         }).toList();
 
         AppConfig.offlineLog('Loaded ${_devices.length} offline devices');
-        _setLoading(false);
+        if (!silent) _setLoading(false);
       } else {
-        // Online mode: Fetch from server
+        // Online mode: Fetch from server (but will try local first internally)
         _devices = await _deviceService.getDevices(
           assignedOnly: assignedOnly,
           projectId: AppConfig.projectId, // Use configured project ID
         );
+        if (!silent) _setLoading(false);
+      }
+
+      // Notify listeners even in silent mode to update UI with new data
+      if (silent) notifyListeners();
+    } on ApiException catch (e) {
+      if (!silent) {
+        _setError(e.message);
         _setLoading(false);
       }
-    } on ApiException catch (e) {
-      _setError(e.message);
-      _setLoading(false);
     } catch (e) {
-      _setError('Failed to fetch devices');
-      _setLoading(false);
+      if (!silent) {
+        _setError('Failed to fetch devices');
+        _setLoading(false);
+      }
     }
   }
 
-  /// Refresh devices (for pull-to-refresh)
-  Future<void> refreshDevices() async {
-    await fetchDevices();
+  /// Refresh devices (for pull-to-refresh and auto-refresh)
+  Future<void> refreshDevices({bool silent = false}) async {
+    await fetchDevices(silent: silent);
   }
 
   /// Select a device by fetching from API

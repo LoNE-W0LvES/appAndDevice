@@ -19,6 +19,31 @@ class DeviceService {
     await _offlineModeService.initialize();
   }
 
+  /// Convert full format data to simplified format (value + options only)
+  /// Full format: {key: "foo", label: "Foo", type: "number", value: 42}
+  /// Simplified format: {value: 42} or {value: "x", options: ["x", "y"]}
+  Map<String, dynamic> _convertToSimplifiedFormat(Map<String, dynamic> data) {
+    final simplified = <String, dynamic>{};
+
+    data.forEach((key, value) {
+      if (value is Map<String, dynamic>) {
+        final simplifiedValue = <String, dynamic>{};
+
+        // Keep only 'value' and 'options' fields
+        if (value.containsKey('value')) {
+          simplifiedValue['value'] = value['value'];
+        }
+        if (value.containsKey('options')) {
+          simplifiedValue['options'] = value['options'];
+        }
+
+        simplified[key] = simplifiedValue;
+      }
+    });
+
+    return simplified;
+  }
+
   /// Fetch all devices
   Future<List<Device>> getDevices({
     bool assignedOnly = true,
@@ -65,9 +90,22 @@ class DeviceService {
           );
         }
 
-        return deviceList
-            .map((json) => Device.fromJson(json as Map<String, dynamic>))
-            .toList();
+        return deviceList.map((json) {
+          final deviceData = json as Map<String, dynamic>;
+
+          // Convert to simplified format (value + options only)
+          if (deviceData.containsKey('deviceConfig') && deviceData['deviceConfig'] is Map<String, dynamic>) {
+            deviceData['deviceConfig'] = _convertToSimplifiedFormat(deviceData['deviceConfig'] as Map<String, dynamic>);
+          }
+          if (deviceData.containsKey('controlData') && deviceData['controlData'] is Map<String, dynamic>) {
+            deviceData['controlData'] = _convertToSimplifiedFormat(deviceData['controlData'] as Map<String, dynamic>);
+          }
+          if (deviceData.containsKey('telemetryData') && deviceData['telemetryData'] is Map<String, dynamic>) {
+            deviceData['telemetryData'] = _convertToSimplifiedFormat(deviceData['telemetryData'] as Map<String, dynamic>);
+          }
+
+          return Device.fromJson(deviceData);
+        }).toList();
       }
 
       throw ApiException(
@@ -80,7 +118,7 @@ class DeviceService {
     }
   }
 
-  /// Get a single device by ID
+  /// Get a single device by ID using simplified endpoints
   Future<Device> getDevice(String deviceId) async {
     // Check if offline mode is enabled - prevent server calls
     final isOffline = await _offlineModeService.isOfflineModeEnabled();
@@ -93,37 +131,56 @@ class DeviceService {
     }
 
     try {
-      final response = await _apiClient.get('${AppConfig.devicesEndpoint}/$deviceId');
+      // Fetch config, control, and telemetry in parallel using simplified endpoints
+      final results = await Future.wait([
+        _apiClient.get(
+          '${AppConfig.deviceConfigEndpoint}?deviceId=$deviceId&fields=value,options',
+        ),
+        _apiClient.get(
+          '${AppConfig.deviceControlEndpoint}?deviceId=$deviceId&fields=value',
+        ),
+        _apiClient.get(
+          '${AppConfig.deviceTelemetryEndpoint}?deviceId=$deviceId&fields=value',
+        ),
+      ]);
 
-      if (response.statusCode == 200) {
-        final data = response.data;
+      final configResponse = results[0];
+      final controlResponse = results[1];
+      final telemetryResponse = results[2];
 
-        // Handle both {data: {...}} and direct object response
-        Map<String, dynamic> deviceData;
-        if (data is Map && data.containsKey('data')) {
-          deviceData = data['data'] as Map<String, dynamic>;
-        } else if (data is Map<String, dynamic>) {
-          deviceData = data;
-        } else {
-          throw ApiException(
-            message: 'Unexpected response format',
-            statusCode: response.statusCode,
-            data: data,
-          );
-        }
+      // Extract data from {success: true, data: {...}} wrapper
+      final configWrapper = configResponse.data as Map<String, dynamic>;
+      final controlWrapper = controlResponse.data as Map<String, dynamic>;
+      final telemetryWrapper = telemetryResponse.data as Map<String, dynamic>;
 
-        final device = Device.fromJson(deviceData);
+      final configDataObj = configWrapper['data'] as Map<String, dynamic>;
+      final controlDataObj = controlWrapper['data'] as Map<String, dynamic>;
+      final telemetryDataObj = telemetryWrapper['data'] as Map<String, dynamic>;
 
-        // Cache device config for offline use
-        await _cacheDeviceConfig(deviceId, device.deviceConfig);
+      // Extract simplified data (value, options only) - already in simplified format!
+      final configData = configDataObj['deviceConfig'] as Map<String, dynamic>? ?? {};
+      final controlData = controlDataObj['controlData'] as Map<String, dynamic>? ?? {};
+      final telemetryData = telemetryDataObj['telemetryData'] as Map<String, dynamic>? ?? {};
 
-        return device;
-      }
+      // Get device name from config response
+      final deviceName = configDataObj['name'] as String? ?? 'Unknown Device';
 
-      throw ApiException(
-        message: 'Failed to fetch device',
-        statusCode: response.statusCode,
-      );
+      final deviceData = <String, dynamic>{
+        'id': deviceId,
+        'name': deviceName,
+        'deviceId': deviceId,
+        'projectId': AppConfig.projectId,
+        'telemetryData': telemetryData,
+        'controlData': controlData,
+        'deviceConfig': configData,
+      };
+
+      final device = Device.fromJson(deviceData);
+
+      // Cache device config for offline use
+      await _cacheDeviceConfig(deviceId, device.deviceConfig);
+
+      return device;
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromError(e);
@@ -136,45 +193,19 @@ class DeviceService {
     Map<String, ControlData> controlData,
   ) async {
     try {
-      // Convert control data to API format
-      final payload = {
-        'controlData': controlData.map(
-          (key, value) => MapEntry(
-            key,
-            value.toJson(),
-          ),
-        ),
-      };
-
-      final response = await _apiClient.patch(
-        '${AppConfig.devicesEndpoint}/$deviceId',
-        data: payload,
+      // Convert control data to simplified format {key: {value: x}}
+      final controlUpdates = controlData.map(
+        (key, value) => MapEntry(key, {'value': value.value}),
       );
 
-      if (response.statusCode == 200) {
-        final data = response.data;
-
-        // Handle both {data: {...}} and direct object response
-        Map<String, dynamic> deviceData;
-        if (data is Map && data.containsKey('data')) {
-          deviceData = data['data'] as Map<String, dynamic>;
-        } else if (data is Map<String, dynamic>) {
-          deviceData = data;
-        } else {
-          throw ApiException(
-            message: 'Unexpected response format',
-            statusCode: response.statusCode,
-            data: data,
-          );
-        }
-
-        return Device.fromJson(deviceData);
-      }
-
-      throw ApiException(
-        message: 'Failed to update control data',
-        statusCode: response.statusCode,
+      // Use simplified control endpoint
+      await _apiClient.post(
+        '${AppConfig.deviceControlEndpoint}?deviceId=$deviceId',
+        data: controlUpdates,
       );
+
+      // Fetch updated device using simplified endpoints
+      return await getDevice(deviceId);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromError(e);
@@ -189,15 +220,16 @@ class DeviceService {
     String type,
   ) async {
     try {
-      final controlData = {
-        controlKey: ControlData(
-          key: controlKey,
-          type: type,
-          value: value,
-        ),
-      };
+      // Use simplified control endpoint
+      await _apiClient.post(
+        '${AppConfig.deviceControlEndpoint}?deviceId=$deviceId',
+        data: {
+          controlKey: {'value': value},
+        },
+      );
 
-      return await updateControlData(deviceId, controlData);
+      // Fetch updated device using simplified endpoints
+      return await getDevice(deviceId);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromError(e);
@@ -283,58 +315,22 @@ class DeviceService {
     }
 
     try {
-      // DISABLED: No longer setting config_update flag when saving device config
-      // Prepare the config_update flag with current timestamp
-      // final configUpdateFlag = ControlData(
-      //   key: 'config_update',
-      //   label: 'Configuration Update',
-      //   type: 'boolean',
-      //   value: true,
-      //   defaultValue: true,
-      //   lastModified: DateTime.now().millisecondsSinceEpoch,
-      //   system: true,
-      // );
-
-      // Prepare payload with only deviceConfig (no controlData update)
-      final payload = {
-        'deviceConfig': deviceConfig.map(
-          (key, value) => MapEntry(key, value.toJson()),
-        ),
-        // DISABLED: No longer updating config_update flag
-        // 'controlData': {
-        //   'config_update': configUpdateFlag.toJson(),
-        // },
-      };
-
-      final response = await _apiClient.patch(
-        '${AppConfig.devicesEndpoint}/$deviceId',
-        data: payload,
+      // Use simplified config endpoint
+      // Convert deviceConfig to simplified format {key: {value: x}}
+      final configUpdates = deviceConfig.map(
+        (key, value) => MapEntry(key, {'value': value.value}),
       );
 
-      if (response.statusCode == 200) {
-        final data = response.data;
-
-        // Handle both {data: {...}} and direct object response
-        Map<String, dynamic> deviceData;
-        if (data is Map && data.containsKey('data')) {
-          deviceData = data['data'] as Map<String, dynamic>;
-        } else if (data is Map<String, dynamic>) {
-          deviceData = data;
-        } else {
-          throw ApiException(
-            message: 'Unexpected response format',
-            statusCode: response.statusCode,
-            data: data,
-          );
-        }
-
-        return Device.fromJson(deviceData);
-      }
-
-      throw ApiException(
-        message: 'Failed to update device configuration',
-        statusCode: response.statusCode,
+      await _apiClient.post(
+        AppConfig.deviceConfigEndpoint,
+        data: {
+          'deviceId': deviceId,
+          'configUpdates': configUpdates,
+        },
       );
+
+      // Fetch updated device using simplified endpoints
+      return await getDevice(deviceId);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromError(e);

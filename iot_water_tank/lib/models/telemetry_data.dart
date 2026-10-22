@@ -16,14 +16,25 @@ class TelemetryData extends Equatable {
 
   /// Create from JSON
   factory TelemetryData.fromJson(String key, Map<String, dynamic> json) {
+    // Determine type - use provided type or infer from value
+    final value = json['value'];
+    String type = json['type'] as String? ?? _inferTypeFromValue(value);
+
     return TelemetryData(
       key: key,
-      type: json['type'] as String,
-      value: json['value'],
+      type: type,
+      value: value,
       timestamp: json['timestamp'] != null
           ? DateTime.parse(json['timestamp'] as String)
           : null,
     );
+  }
+
+  /// Infer telemetry type from value
+  static String _inferTypeFromValue(dynamic value) {
+    if (value is bool) return 'boolean';
+    if (value is num) return 'number';
+    return 'string';
   }
 
   /// Convert to JSON

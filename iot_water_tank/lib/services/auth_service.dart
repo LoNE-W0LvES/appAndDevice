@@ -33,10 +33,18 @@ class AuthService {
       if (response.statusCode == 200) {
         // Check if we have the session cookie
         final cookies = await _apiClient.getCookies(AppConfig.baseUrl);
+        print('[Auth] 🍪 All cookies retrieved: ${cookies.length}');
+        for (var cookie in cookies) {
+          print('[Auth] 🍪 Cookie: ${cookie.name} = ${cookie.value.substring(0, cookie.value.length > 20 ? 20 : cookie.value.length)}...');
+        }
+
         final sessionCookie = cookies.firstWhere(
           (cookie) => cookie.name == AppConfig.sessionCookieName,
           orElse: () => Cookie('', ''),
         );
+
+        print('[Auth] 🔑 Session cookie found: ${sessionCookie.value.isNotEmpty}');
+        print('[Auth] 🔑 Session cookie value length: ${sessionCookie.value.length}');
 
         if (sessionCookie.value.isNotEmpty) {
           // Save session state
@@ -55,9 +63,14 @@ class AuthService {
           // Return user data if available
           final data = response.data;
           if (data is Map<String, dynamic>) {
+            print('[Auth] ✅ Sign-in successful, returning user data');
             return data;
           }
+        } else {
+          print('[Auth] ❌ Session cookie is EMPTY!');
         }
+      } else {
+        print('[Auth] ❌ Response status code is NOT 200: ${response.statusCode}');
       }
 
       throw ApiException(

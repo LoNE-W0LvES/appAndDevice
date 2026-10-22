@@ -32,6 +32,10 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
   static final _ipRegex = RegExp(
     r'^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$',
   );
+  // mDNS hostname validation regex (e.g., watertank.local)
+  static final _hostnameRegex = RegExp(
+    r'^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.local$',
+  );
 
   @override
   void initState() {
@@ -262,27 +266,27 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
                           ),
                           const SizedBox(height: 16),
 
-                          // Local IP TextField (Optional - can be set later in device settings)
+                          // Local IP/Hostname TextField (Optional - can be set later in device settings)
                           TextFormField(
                             controller: _localIpController,
                             enabled: !_isLoading,
                             textInputAction: TextInputAction.done,
-                            keyboardType: TextInputType.number,
                             onFieldSubmitted: (_) => _handleAddDevice(),
                             decoration: InputDecoration(
-                              labelText: 'Device IP Address (Optional)',
-                              hintText: '192.168.1.100',
-                              helperText: 'Set later in device settings after WiFi configuration',
+                              labelText: 'Device Address (Optional)',
+                              hintText: '192.168.1.100 or custom.local',
+                              helperText: 'Auto-generates mDNS hostname from device ID if not set',
                               prefixIcon: const Icon(Icons.router),
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(12),
                               ),
                             ),
                             validator: (value) {
-                              // IP is optional, but if provided, must be valid
+                              // Address is optional, but if provided, must be valid IP or hostname
                               if (value != null && value.trim().isNotEmpty) {
-                                if (!_ipRegex.hasMatch(value.trim())) {
-                                  return 'Invalid IP address format';
+                                final trimmed = value.trim();
+                                if (!_ipRegex.hasMatch(trimmed) && !_hostnameRegex.hasMatch(trimmed)) {
+                                  return 'Invalid IP address or hostname format';
                                 }
                               }
                               return null;

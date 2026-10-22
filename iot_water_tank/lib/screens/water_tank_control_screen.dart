@@ -2,10 +2,15 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/device.dart';
+import '../models/control_data.dart';
+import '../models/telemetry_data.dart';
+import '../models/device_config_parameter.dart';
 import '../providers/device_provider.dart';
 import '../providers/offline_provider.dart';
 import '../providers/theme_provider.dart' as app_theme;
 import '../providers/timestamp_provider.dart';
+import '../providers/mqtt_provider.dart';
+import '../services/connection_manager.dart';
 import '../widgets/loading_widget.dart';
 import '../widgets/error_widget.dart';
 import '../widgets/circular_water_level.dart';
@@ -31,6 +36,11 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
   DateTime _lastUpdate = DateTime.now();
   late AnimationController _pulseController;
   late Animation<double> _pulseAnimation;
+  bool _mqttConnected = false;
+
+  // Connection manager for smart fallback (default MQTT, discover LOCAL)
+  final ConnectionManager _connectionManager = ConnectionManager();
+  ConnectionMode _currentMode = ConnectionMode.mqtt; // Default to MQTT
 
   @override
   void initState() {
@@ -46,12 +56,165 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
     _pulseAnimation = Tween<double>(begin: 0.3, end: 1.0).animate(
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
     );
-    // Sync timestamp when screen loads (schedule after build completes)
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _syncTimestamp();
-    });
-    // Start auto-refresh timer (every 3 seconds)
+
+    // Connect to MQTT and subscribe to device
+    _connectMqtt();
+
+    // Start auto-refresh timer as fallback (every 10 seconds with MQTT, was 3 without)
     _startAutoRefresh();
+
+    // Sync timestamp in background after 5 seconds (don't block initial load)
+    Future.delayed(const Duration(seconds: 5), () {
+      if (mounted) {
+        _syncTimestamp();
+      }
+    });
+  }
+
+  /// Connect to MQTT and set up real-time updates
+  Future<void> _connectMqtt() async {
+    final mqttProvider = context.read<MqttProvider>();
+    final deviceProvider = context.read<DeviceProvider>();
+
+    // Initialize connection manager
+    await _connectionManager.initialize();
+
+    // Set up connection manager callbacks
+    _connectionManager.onModeChanged = (deviceId, mode) {
+      if (mounted) {
+        setState(() => _currentMode = mode);
+      }
+    };
+
+    // Register device with connection manager
+    final device = deviceProvider.selectedDevice;
+    if (device != null) {
+      _connectionManager.registerDevice(device.deviceId, device.effectiveLocalAddress);
+      _currentMode = _connectionManager.getMode(device.deviceId);
+    }
+
+    // Set up MQTT callbacks for real-time updates
+    mqttProvider.onTelemetryUpdate = _onTelemetryUpdate;
+    mqttProvider.onControlUpdate = _onControlUpdate;
+    mqttProvider.onConfigUpdate = _onConfigUpdate;
+    mqttProvider.onStatusUpdate = _onStatusUpdate;
+
+    // Listen for connection state changes
+    mqttProvider.addListener(_onMqttConnectionChange);
+
+    // Connect to broker
+    final connected = await mqttProvider.connect();
+    if (connected && mounted) {
+      setState(() => _mqttConnected = true);
+      _restartAutoRefresh(); // Restart with slower interval
+
+      // Subscribe to selected device
+      if (device != null) {
+        await mqttProvider.subscribeToDevice(device.deviceId);
+      }
+    }
+  }
+
+  /// Handle MQTT connection state changes
+  void _onMqttConnectionChange() {
+    final mqttProvider = context.read<MqttProvider>();
+    final wasConnected = _mqttConnected;
+    final nowConnected = mqttProvider.isConnected;
+
+    if (wasConnected != nowConnected && mounted) {
+      setState(() => _mqttConnected = nowConnected);
+
+      // Notify connection manager about MQTT state change
+      _connectionManager.onMqttConnectionChanged(nowConnected);
+
+      _restartAutoRefresh(); // Adjust polling interval
+
+      if (nowConnected) {
+        AppConfig.mqttLog('MQTT reconnected - using real-time updates');
+        // Re-subscribe to device
+        final deviceProvider = context.read<DeviceProvider>();
+        final device = deviceProvider.selectedDevice;
+        if (device != null) {
+          mqttProvider.subscribeToDevice(device.deviceId);
+        }
+      } else {
+        AppConfig.mqttLog('MQTT disconnected - falling back to REST polling');
+      }
+    }
+  }
+
+  /// Restart auto-refresh timer with appropriate interval
+  void _restartAutoRefresh() {
+    _refreshTimer?.cancel();
+    _startAutoRefresh();
+  }
+
+  /// Handle real-time telemetry updates from MQTT
+  void _onTelemetryUpdate(Map<String, TelemetryData> telemetry) {
+    if (!mounted) return;
+
+    final deviceProvider = context.read<DeviceProvider>();
+    final device = deviceProvider.selectedDevice;
+    if (device == null) return;
+
+    // Merge new telemetry with existing device
+    final updatedTelemetry = Map<String, TelemetryData>.from(device.telemetryData);
+    updatedTelemetry.addAll(telemetry);
+
+    final updatedDevice = device.copyWith(telemetryData: updatedTelemetry);
+    deviceProvider.setSelectedDevice(updatedDevice);
+
+    setState(() => _lastUpdate = DateTime.now());
+  }
+
+  /// Handle real-time control updates from MQTT
+  void _onControlUpdate(Map<String, ControlData> control) {
+    if (!mounted) return;
+
+    final deviceProvider = context.read<DeviceProvider>();
+    final device = deviceProvider.selectedDevice;
+    if (device == null) return;
+
+    // Merge new control with existing device
+    final updatedControl = Map<String, ControlData>.from(device.controlData);
+    updatedControl.addAll(control);
+
+    final updatedDevice = device.copyWith(controlData: updatedControl);
+    deviceProvider.setSelectedDevice(updatedDevice);
+
+    setState(() => _lastUpdate = DateTime.now());
+  }
+
+  /// Handle real-time config updates from MQTT
+  void _onConfigUpdate(Map<String, DeviceConfigParameter> config) {
+    if (!mounted) return;
+
+    final deviceProvider = context.read<DeviceProvider>();
+    final device = deviceProvider.selectedDevice;
+    if (device == null) return;
+
+    // Merge new config with existing device
+    final updatedConfig = Map<String, DeviceConfigParameter>.from(device.deviceConfig);
+    updatedConfig.addAll(config);
+
+    final updatedDevice = device.copyWith(deviceConfig: updatedConfig);
+    deviceProvider.setSelectedDevice(updatedDevice);
+
+    setState(() => _lastUpdate = DateTime.now());
+  }
+
+  /// Handle real-time status updates from MQTT
+  void _onStatusUpdate(bool isOnline) {
+    if (!mounted) return;
+
+    final deviceProvider = context.read<DeviceProvider>();
+    final device = deviceProvider.selectedDevice;
+    if (device == null) return;
+
+    final updatedDevice = device.copyWith(isActive: isOnline);
+    deviceProvider.setSelectedDevice(updatedDevice);
+
+    setState(() => _lastUpdate = DateTime.now());
   }
 
   @override
@@ -75,8 +238,8 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
 
     if (deviceProvider.selectedDevice != null) {
       final device = deviceProvider.selectedDevice!;
-      // Get local IP from device model (stored for offline mode)
-      final localIp = device.localIp;
+      // Get local address from device model (defaults to watertank.local)
+      final localAddress = device.effectiveLocalAddress;
 
       // Check if phone time is valid (after November 2024)
       final phoneTime = DateTime.now();
@@ -90,14 +253,12 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
         return; // Don't sync with invalid phone time
       }
 
-      if (localIp != null && localIp.isNotEmpty) {
-        // Sync timestamp with device
-        // TimestampService handles offline/online mode automatically
-        await timestampProvider.syncDevice(
-          device.deviceId,
-          localIp: localIp,
-        );
-      }
+      // Sync timestamp with device using effective address
+      // TimestampService handles offline/online mode automatically
+      await timestampProvider.syncDevice(
+        device.deviceId,
+        localIp: localAddress,
+      );
     }
   }
 
@@ -153,19 +314,58 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
     WidgetsBinding.instance.removeObserver(this);
     _refreshTimer?.cancel();
     _pulseController.dispose();
+
+    // Clear ConnectionManager callbacks
+    _connectionManager.onModeChanged = null;
+
+    // Clear MQTT callbacks and listener
+    try {
+      final mqttProvider = context.read<MqttProvider>();
+      mqttProvider.removeListener(_onMqttConnectionChange);
+      mqttProvider.onTelemetryUpdate = null;
+      mqttProvider.onControlUpdate = null;
+      mqttProvider.onConfigUpdate = null;
+      mqttProvider.onStatusUpdate = null;
+    } catch (_) {
+      // Provider may not be available during dispose
+    }
+
     super.dispose();
   }
 
   void _startAutoRefresh() {
-    _refreshTimer = Timer.periodic(const Duration(seconds: 3), (timer) async {
-      // Only fetch data if this screen is the currently visible route
-      // This prevents unnecessary data fetching when user navigates to other screens
-      if (!mounted) return;
+    // When MQTT is connected, no REST/webserver polling needed
+    // MQTT provides real-time updates for telemetry, control, and config
+    // Only poll when MQTT is NOT connected
+    if (_mqttConnected) {
+      AppConfig.mqttLog('MQTT connected - disabling REST polling');
+      _refreshTimer?.cancel();
+      _refreshTimer = null;
+      return;
+    }
 
+    // MQTT not connected - use REST/local polling as fallback
+    // LOCAL mode: Poll every 3 seconds (direct device connection)
+    // API mode: Poll every 10 seconds (cloud fallback)
+    Duration interval;
+    if (_currentMode == ConnectionMode.local) {
+      interval = const Duration(seconds: 3);
+    } else {
+      interval = const Duration(seconds: 10);
+    }
+
+    AppConfig.deviceLog('Starting REST polling (${interval.inSeconds}s interval) - MQTT not connected');
+
+    _refreshTimer = Timer.periodic(interval, (timer) async {
+      // Skip if screen not visible
+      if (!mounted) return;
       final isCurrentRoute = ModalRoute.of(context)?.isCurrent ?? false;
-      if (!isCurrentRoute) {
-        // User has navigated to another screen (e.g., device settings, config editor)
-        // Skip this fetch cycle to save resources and avoid unnecessary requests
+      if (!isCurrentRoute) return;
+
+      // Double-check: skip if MQTT reconnected
+      if (_mqttConnected) {
+        AppConfig.mqttLog('MQTT reconnected - stopping REST poll');
+        timer.cancel();
         return;
       }
 
@@ -175,22 +375,21 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
 
       if (deviceProvider.selectedDevice != null && !deviceProvider.isLoading) {
         try {
-          // Get local IP from device model (stored for offline mode)
-          final localIp = deviceProvider.selectedDevice!.localIp;
-          final deviceId = deviceProvider.selectedDevice!.id;
+          final localAddress = deviceProvider.selectedDevice!.effectiveLocalAddress;
+          final deviceId = deviceProvider.selectedDevice!.deviceId;
 
           // Periodic timestamp sync (every hour)
           if (timestampProvider.needsSync()) {
             await timestampProvider.syncDevice(
               deviceProvider.selectedDevice!.deviceId,
-              localIp: localIp?.toString(),
+              localIp: localAddress,
             );
           }
 
           // Use getDeviceLiveData for efficient updates (telemetry + control only)
           final device = await offlineProvider.service.getDeviceLiveData(
             deviceId,
-            localIp: localIp?.toString(),
+            localIp: localAddress,
           );
 
           deviceProvider.setSelectedDevice(device);
@@ -398,90 +597,100 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
 
         const SizedBox(width: 4),
 
-        // Mode indicator flag
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          decoration: BoxDecoration(
-            color: isWebserverMode
-                ? Colors.blue.withOpacity(0.15)
-                : Colors.purple.withOpacity(0.15),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: isWebserverMode
-                  ? Colors.blue.withOpacity(0.5)
-                  : Colors.purple.withOpacity(0.5),
-              width: 1.5,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                isWebserverMode ? Icons.router : Icons.cloud,
-                size: 14,
-                color: isWebserverMode ? Colors.blue : Colors.purple,
-              ),
-              const SizedBox(width: 4),
-              Text(
-                isWebserverMode ? 'LOCAL' : 'API',
-                style: TextStyle(
-                  color: isWebserverMode ? Colors.blue : Colors.purple,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 10,
-                  letterSpacing: 0.5,
+        // Connection mode badge: LOCAL (blue) / MQTT (green) / API (purple)
+        // Tap to cycle: LOCAL → MQTT → API → LOCAL
+        Consumer<MqttProvider>(
+          builder: (context, mqttProvider, child) {
+            // Get current mode from connection manager
+            final mode = _connectionManager.getMode(device.deviceId);
+
+            // Determine display based on mode
+            String label;
+            Color baseColor;
+            IconData icon;
+
+            switch (mode) {
+              case ConnectionMode.local:
+                label = 'LOCAL';
+                baseColor = Colors.blue;
+                icon = Icons.router;
+                break;
+              case ConnectionMode.mqtt:
+                label = 'MQTT';
+                baseColor = Colors.green;
+                icon = Icons.wifi;
+                break;
+              case ConnectionMode.api:
+                label = 'API';
+                baseColor = Colors.purple;
+                icon = Icons.cloud;
+                break;
+            }
+
+            return GestureDetector(
+              onTap: () {
+                // Toggle mode: LOCAL → MQTT → API → LOCAL
+                final newMode = _connectionManager.toggleMode(device.deviceId);
+                setState(() => _currentMode = newMode);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('Switched to ${newMode.name.toUpperCase()} mode'),
+                    duration: const Duration(seconds: 2),
+                  ),
+                );
+              },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: baseColor.withOpacity(0.15),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: baseColor.withOpacity(0.5),
+                    width: 1.5,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(icon, size: 14, color: baseColor),
+                    const SizedBox(width: 4),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        color: baseColor,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 10,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
+            );
+          },
         ),
 
         const Spacer(),
 
-        // Online/Offline Status Badge
+        // Online/Offline Status - just pulsing dot (no text)
         AnimatedBuilder(
           animation: _pulseAnimation,
           builder: (context, child) {
             final statusColor = device.isOnline ? Colors.green : Colors.red;
-            final statusText = device.isOnline ? 'ONLINE' : 'OFFLINE';
 
             return Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              width: 12,
+              height: 12,
               decoration: BoxDecoration(
-                color: statusColor.withOpacity(0.2 + (device.isOnline ? _pulseAnimation.value * 0.2 : 0)),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: statusColor.withOpacity(device.isOnline ? _pulseAnimation.value : 0.7),
-                  width: 2,
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: statusColor,
-                      shape: BoxShape.circle,
-                      boxShadow: device.isOnline ? [
-                        BoxShadow(
-                          color: statusColor.withOpacity(_pulseAnimation.value),
-                          blurRadius: 8,
-                          spreadRadius: 2,
-                        ),
-                      ] : null,
-                    ),
+                color: statusColor,
+                shape: BoxShape.circle,
+                boxShadow: device.isOnline ? [
+                  BoxShadow(
+                    color: statusColor.withOpacity(_pulseAnimation.value),
+                    blurRadius: 8,
+                    spreadRadius: 2,
                   ),
-                  const SizedBox(width: 6),
-                  Text(
-                    statusText,
-                    style: TextStyle(
-                      color: statusColor,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
+                ] : null,
               ),
             );
           },
@@ -589,40 +798,62 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
         onTap: _isTogglingPump
             ? null
             : () async {
-                setState(() => _isTogglingPump = true);
-
+                final mqttProvider = context.read<MqttProvider>();
                 final offlineProvider = context.read<OfflineProvider>();
                 final deviceProvider = context.read<DeviceProvider>();
-                // Get local IP from device model (stored for offline mode)
-                final localIp = device.localIp;
+                // Get effective local address from device model (defaults to watertank.local)
+                final localAddress = device.effectiveLocalAddress;
+
+                // Calculate the new state
+                final newPumpState = !pumpSwitch;
+
+                // OPTIMISTIC UPDATE: Update UI immediately for instant feedback
+                final updatedControlData = Map<String, ControlData>.from(device.controlData);
+                updatedControlData['pumpSwitch'] = ControlData(
+                  key: 'pumpSwitch',
+                  type: 'boolean',
+                  value: newPumpState,
+                );
+                final optimisticDevice = device.copyWith(controlData: updatedControlData);
+                deviceProvider.setSelectedDevice(optimisticDevice);
+
+                setState(() => _isTogglingPump = true);
 
                 try {
-                  await offlineProvider.service.updateControl(
-                    device.id,
-                    'pumpSwitch',
-                    !pumpSwitch,
-                    'boolean',
-                    localIp: localIp?.toString(),
-                  );
-
-                  // Immediately fetch updated device data for instant UI update
-                  try {
-                    final updatedDevice = await offlineProvider.service.getDeviceLiveData(
+                  // Use MQTT if connected, otherwise fall back to REST
+                  if (mqttProvider.isConnected) {
+                    // MQTT: Publish control update (instant)
+                    mqttProvider.updateControl('pumpSwitch', newPumpState);
+                    AppConfig.mqttLog('Pump control sent via MQTT');
+                  } else {
+                    // REST: Fall back to HTTP API
+                    await offlineProvider.service.updateControl(
                       device.id,
-                      localIp: localIp?.toString(),
+                      'pumpSwitch',
+                      newPumpState,
+                      'boolean',
+                      localIp: localAddress,
                     );
-                    deviceProvider.setSelectedDevice(updatedDevice);
 
-                    if (mounted) {
-                      setState(() {
-                        _lastUpdate = DateTime.now();
-                      });
+                    // Fetch updated device data to sync with actual device state
+                    try {
+                      final updatedDevice = await offlineProvider.service.getDeviceLiveData(
+                        device.deviceId,
+                        localIp: localAddress,
+                      );
+                      deviceProvider.setSelectedDevice(updatedDevice);
+
+                      if (mounted) {
+                        setState(() {
+                          _lastUpdate = DateTime.now();
+                        });
+                      }
+                    } catch (e) {
+                      AppConfig.deviceLog('Failed to fetch updated data after pump toggle: $e');
                     }
-                  } catch (e) {
-                    AppConfig.deviceLog('Failed to fetch updated data after pump toggle: $e');
                   }
 
-                  if (!offlineProvider.isOnline && mounted) {
+                  if (!offlineProvider.isOnline && !mqttProvider.isConnected && mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(
                         content: Text('Command queued for sync (offline mode)'),
@@ -631,6 +862,9 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen>
                     );
                   }
                 } catch (e) {
+                  // Revert optimistic update on error
+                  deviceProvider.setSelectedDevice(device);
+
                   if (mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
