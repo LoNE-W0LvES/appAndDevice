@@ -179,6 +179,22 @@ class AppCodeService {
     );
   }
 
+  /// Codes the user already said "Not now" to (or that could not be added)
+  Future<Set<String>> offeredCodes() async {
+    final raw = await _storage.read(key: '${AppConfig.appCodesKey}_offered');
+    if (raw == null) return {};
+    try {
+      return (jsonDecode(raw) as List).whereType<String>().toSet();
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> markOffered(Iterable<String> codes) async {
+    final set = (await offeredCodes())..addAll(codes);
+    await _storage.write(key: '${AppConfig.appCodesKey}_offered', value: jsonEncode(set.toList()));
+  }
+
   Future<void> removeCode(String code) async {
     final list = (await savedCodes()).where((c) => c.code != code).toList();
     await _storage.write(

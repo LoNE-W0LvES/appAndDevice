@@ -5,6 +5,7 @@ import '../services/device_service.dart';
 import '../services/offline_mode_service.dart';
 import '../utils/api_exception.dart';
 import '../widgets/ui.dart';
+import 'qr_scan_screen.dart';
 
 /// Add a device by its Device ID. Signed in: claims it on the server.
 /// Offline mode: saves it on this phone with an optional name and address.
@@ -168,6 +169,19 @@ class _AddDeviceScreenState extends State<AddDeviceScreen> {
                 onPressed: _isLoading || !_isValid ? null : _submit,
                 child: _isLoading ? const Spinner() : const Text('Add device'),
               ),
+              if (!_isOfflineMode) ...[
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _isLoading
+                      ? null
+                      : () => Navigator.pushReplacement(
+                            context,
+                            MaterialPageRoute(builder: (_) => const QrScanScreen()),
+                          ),
+                  icon: const Icon(Icons.qr_code_scanner, size: 18),
+                  label: const Text('Scan QR code instead'),
+                ),
+              ],
             ],
           ),
         ),

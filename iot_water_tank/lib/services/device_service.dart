@@ -153,6 +153,34 @@ class DeviceService {
     return data is Map<String, dynamic> ? data : <String, dynamic>{};
   }
 
+  /// Add a device to the signed-in account with its QR app code (ac_...).
+  /// The QR proves the user has the device. Returns the server message.
+  Future<String> claimByAppCode(String appCode) async {
+    try {
+      final response = await _apiClient.post(
+        '${AppConfig.devicesEndpoint}/claim',
+        data: {'appCode': appCode},
+      );
+      final data = response.data;
+      final msg = data is Map ? data['message']?.toString() : null;
+      return msg ?? 'Added to your devices';
+    } on ApiException catch (e) {
+      switch (e.statusCode) {
+        case 404:
+          throw ApiException(message: "This QR code isn't valid anymore.", statusCode: 404);
+        case 429:
+          throw ApiException(message: 'Too many tries. Wait a minute and try again.', statusCode: 429);
+        case 409:
+          // Server explains who owns it; keep its message
+          throw ApiException(
+            message: e.data is Map ? e.message : 'This device already belongs to another account.',
+            statusCode: 409,
+          );
+      }
+      rethrow;
+    }
+  }
+
   /// Unclaim a device (remove from account)
   Future<Map<String, dynamic>> unclaimDevice(String deviceId) async {
     final response = await _apiClient.post(

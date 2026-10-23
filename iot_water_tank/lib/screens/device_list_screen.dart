@@ -4,6 +4,7 @@ import '../models/device.dart';
 import '../providers/device_provider.dart';
 import '../providers/mdns_provider.dart';
 import '../services/offline_mode_service.dart';
+import '../widgets/claim_flow.dart';
 import '../widgets/ui.dart';
 import 'add_device_screen.dart';
 import 'app_settings_screen.dart';
@@ -49,6 +50,8 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
     await deviceProvider.fetchDevices();
     mdns.registerDevices({for (final d in deviceProvider.allDevices) d.deviceId: d.localIp});
     mdns.discoverDevices();
+    // Devices scanned before signing in: offer to add them to the account
+    if (mounted) await offerScannedDevices(context);
   }
 
   Future<void> _checkOfflineMode() async {

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import '../services/app_code_service.dart';
+import '../widgets/claim_flow.dart';
 import '../widgets/ui.dart';
 import 'app_code_device_screen.dart';
 
@@ -42,6 +43,22 @@ class _QrScanScreenState extends State<QrScanScreen> {
     if (_handled) return;
     _handled = true;
     await _controller.stop();
+    if (!mounted) return;
+    // Signed in: offer to add it to the account first
+    if (signedIn(context)) {
+      final outcome = await offerToClaim(context, code);
+      if (!mounted) return;
+      if (outcome == ClaimOutcome.added) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        return;
+      }
+      if (outcome == ClaimOutcome.failed) {
+        _handled = false;
+        await _loadSaved();
+        if (mounted) await _controller.start();
+        return;
+      }
+    }
     if (!mounted) return;
     await Navigator.push(
       context,
@@ -122,8 +139,11 @@ class _QrScanScreenState extends State<QrScanScreen> {
           ),
           const SizedBox(height: 16),
           Text(
-            'Point the camera at the QR code on the device page of the IoT Hub website. '
-            'No account needed.',
+            signedIn(context)
+                ? 'Point the camera at the QR code on the device or on its page of the IoT Hub website. '
+                    'You can add it to your devices or just view it.'
+                : 'Point the camera at the QR code on the device page of the IoT Hub website. '
+                    'No account needed.',
             textAlign: TextAlign.center,
             style: TextStyle(color: muted),
           ),
