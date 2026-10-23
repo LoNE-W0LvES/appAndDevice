@@ -245,6 +245,7 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
 
   Widget _row(Device device) {
     final subtitle = [
+      if (device.isShared) 'Shared',
       if (device.projectName != null) device.projectName!,
       device.isOnline ? 'Online' : 'Last seen ${device.lastSeenText.toLowerCase()}',
     ].join(' · ');

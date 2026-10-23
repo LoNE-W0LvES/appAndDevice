@@ -24,6 +24,15 @@ class Device extends Equatable {
   final bool online; // Server: lastSeen within 2 minutes; local: reachable
   final String? firmwareVersion;
 
+  /// Your role on a signed-in account: "owner", "member" (shared with you)
+  /// or null (offline mode, or an admin viewing someone else's device)
+  final String? role;
+
+  /// People with access besides the owner
+  final int memberCount;
+
+  bool get isShared => role == 'member';
+
   const Device({
     required this.id,
     required this.name,
@@ -42,6 +51,8 @@ class Device extends Equatable {
     this.localIp,
     this.online = false,
     this.firmwareVersion,
+    this.role,
+    this.memberCount = 0,
   });
 
   /// Create from JSON
@@ -141,6 +152,8 @@ class Device extends Equatable {
       localIp: json['localIp'] as String?,
       online: json['online'] as bool? ?? false,
       firmwareVersion: json['firmwareVersion'] as String?,
+      role: json['role'] as String?,
+      memberCount: (json['memberCount'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -170,6 +183,8 @@ class Device extends Equatable {
       if (localIp != null) 'localIp': localIp,
       'online': online,
       if (firmwareVersion != null) 'firmwareVersion': firmwareVersion,
+      if (role != null) 'role': role,
+      'memberCount': memberCount,
     };
   }
 
@@ -264,6 +279,8 @@ class Device extends Equatable {
     String? localIp,
     bool? online,
     String? firmwareVersion,
+    String? role,
+    int? memberCount,
   }) {
     return Device(
       id: id ?? this.id,
@@ -283,6 +300,8 @@ class Device extends Equatable {
       localIp: localIp ?? this.localIp,
       online: online ?? this.online,
       firmwareVersion: firmwareVersion ?? this.firmwareVersion,
+      role: role ?? this.role,
+      memberCount: memberCount ?? this.memberCount,
     );
   }
 
@@ -305,6 +324,8 @@ class Device extends Equatable {
         localIp,
         online,
         firmwareVersion,
+        role,
+        memberCount,
       ];
 
   @override

@@ -173,12 +173,32 @@ class DeviceService {
         case 409:
           // Server explains who owns it; keep its message
           throw ApiException(
-            message: e.data is Map ? e.message : 'This device already belongs to another account.',
+            message: e.data is Map ? e.message : 'This device cannot be added to more accounts.',
             statusCode: 409,
           );
       }
       rethrow;
     }
+  }
+
+  /// People with access to a device (owner + members). [id] is the
+  /// device's database id (Device.id), not the Device ID.
+  Future<DeviceMembers> getMembers(String id) async {
+    final response = await _apiClient.get('${AppConfig.devicesEndpoint}/$id/members');
+    final data = response.data;
+    if (data is! Map) throw ApiException(message: 'Unexpected response from server');
+    return DeviceMembers.fromJson(Map<String, dynamic>.from(data));
+  }
+
+  /// Remove a member (or yourself). The owner cannot be removed (403).
+  Future<DeviceMembers> removeMember(String id, String userId) async {
+    final response = await _apiClient.delete(
+      '${AppConfig.devicesEndpoint}/$id/members',
+      queryParameters: {'userId': userId},
+    );
+    final data = response.data;
+    if (data is! Map) throw ApiException(message: 'Unexpected response from server');
+    return DeviceMembers.fromJson(Map<String, dynamic>.from(data));
   }
 
   /// Unclaim a device (remove from account)
@@ -201,4 +221,43 @@ class DeviceService {
       AppConfig.errorLog('Failed to cache device config', error: e);
     }
   }
+}
+
+/// One person with access to a device
+class DevicePerson {
+  final String id;
+  final String name;
+  final String? email;
+  final DateTime? addedAt;
+  final bool you;
+
+  DevicePerson({required this.id, required this.name, this.email, this.addedAt, this.you = false});
+
+  factory DevicePerson.fromJson(Map<String, dynamic> json) => DevicePerson(
+        id: json['id']?.toString() ?? '',
+        name: (json['name'] as String?)?.trim().isNotEmpty == true
+            ? json['name'] as String
+            : (json['email'] as String? ?? 'Someone'),
+        email: json['email'] as String?,
+        addedAt: json['addedAt'] is String ? DateTime.tryParse(json['addedAt'] as String) : null,
+        you: json['you'] == true,
+      );
+}
+
+/// Owner and members of a device
+class DeviceMembers {
+  final DevicePerson? owner;
+  final List<DevicePerson> members;
+
+  DeviceMembers({this.owner, this.members = const []});
+
+  factory DeviceMembers.fromJson(Map<String, dynamic> json) => DeviceMembers(
+        owner: json['owner'] is Map ? DevicePerson.fromJson(Map<String, dynamic>.from(json['owner'] as Map)) : null,
+        members: json['members'] is List
+            ? (json['members'] as List)
+                .whereType<Map>()
+                .map((m) => DevicePerson.fromJson(Map<String, dynamic>.from(m)))
+                .toList()
+            : [],
+      );
 }

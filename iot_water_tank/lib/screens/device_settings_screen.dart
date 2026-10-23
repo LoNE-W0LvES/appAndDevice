@@ -11,6 +11,7 @@ import '../theme/app_themes.dart';
 import '../utils/api_exception.dart';
 import '../widgets/ui.dart';
 import 'device_config_edit_screen.dart';
+import 'device_people_screen.dart';
 import 'water_tank_control_screen.dart';
 import 'wifi_setup_screen.dart';
 
@@ -54,8 +55,12 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
   Future<void> _remove() async {
     final ok = await confirm(
       context,
-      title: 'Remove ${device.name}?',
-      message: 'It will be removed from your account. You need the Device ID to add it again.',
+      title: 'Remove ${device.name} from your devices?',
+      message: device.isShared
+          ? 'You will lose access. The owner and others keep it. Scan its QR code to add it again.'
+          : device.memberCount > 0
+              ? 'You will lose access. The person it has been shared with the longest becomes the owner.'
+              : 'It will be removed from your account. Scan its QR code or use the Device ID to add it again.',
       action: 'Remove',
       danger: true,
     );
@@ -216,6 +221,28 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
               _info('Last seen', device.lastSeenText),
             ],
           ),
+          if (device.role != null)
+            Group(
+              title: 'Sharing',
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.group_outlined),
+                  title: const Text('People'),
+                  subtitle: Text(
+                    device.isShared
+                        ? 'Shared with you by its owner'
+                        : device.memberCount == 0
+                            ? 'Only you. Others are added when they scan its QR code.'
+                            : 'Shared with ${device.memberCount} ${device.memberCount == 1 ? 'person' : 'people'}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => DevicePeopleScreen(device: device)),
+                  ),
+                ),
+              ],
+            ),
           Group(
             title: 'Connection',
             children: [
@@ -259,7 +286,10 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
           Card(
             child: ListTile(
               leading: _isRemoving ? const Spinner(color: AppThemes.bad) : const Icon(Icons.delete_outline, color: AppThemes.bad),
-              title: Text(_isRemoving ? 'Removing…' : 'Remove device', style: const TextStyle(color: AppThemes.bad)),
+              title: Text(
+                _isRemoving ? 'Removing…' : 'Remove from my devices',
+                style: const TextStyle(color: AppThemes.bad),
+              ),
               onTap: _isRemoving ? null : _remove,
             ),
           ),
