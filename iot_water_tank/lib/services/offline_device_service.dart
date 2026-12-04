@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/device.dart';
@@ -67,6 +68,8 @@ class OfflineDeviceService {
       try {
         final fresh = await _getFromLocal(device, host);
         _mdns.recordLocalSuccess(device.deviceId);
+        // Device has no battery clock: give it the phone's time (throttled)
+        unawaited(_local.syncTime(host, device.deviceId));
         await _cacheDeviceData(fresh);
         return fresh;
       } on ApiException catch (e) {

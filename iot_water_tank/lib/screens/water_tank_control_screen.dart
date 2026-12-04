@@ -7,10 +7,12 @@ import '../providers/device_provider.dart';
 import '../providers/mdns_provider.dart';
 import '../providers/offline_provider.dart';
 import '../services/offline_device_service.dart';
+import '../services/schedule_backend.dart';
 import '../utils/api_exception.dart';
 import '../widgets/dynamic_fields.dart';
 import '../widgets/tank_gauge.dart';
 import '../widgets/ui.dart';
+import 'device_schedules_screen.dart';
 import 'device_settings_screen.dart';
 
 /// Device dashboard. Built from the device's own fields (any project);
@@ -267,6 +269,19 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen> with Wi
                     ))
                 .toList(),
           ),
+        // On the same WiFi / hotspot: pump schedules kept on the device itself
+        if (device.schedulesFeature != false &&
+            context.watch<MdnsProvider>().isUsingLocal(device.deviceId) &&
+            device.localIp != null)
+          Group(children: [
+            ListTile(
+              leading: const Icon(Icons.schedule),
+              title: const Text('Schedules'),
+              subtitle: const Text('Pump times, kept on the device'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _openLocalSchedules(device, controls),
+            ),
+          ]),
         if (readings.isEmpty && controls.isEmpty && !hasTank)
           const Padding(
             padding: EdgeInsets.only(top: 48),
@@ -277,6 +292,20 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen> with Wi
             ),
           ),
       ],
+    );
+  }
+
+  void _openLocalSchedules(Device device, List<FieldView> controls) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => DeviceSchedulesScreen(
+          backend: LocalScheduleBackend(host: device.localIp!, deviceId: device.deviceId),
+          deviceName: device.name,
+          controls: controls,
+          canControl: true,
+        ),
+      ),
     );
   }
 

@@ -33,6 +33,11 @@ class Device extends Equatable {
 
   bool get isShared => role == 'member';
 
+  /// Project switches from the website (features.schedules / runHistory).
+  /// null = not sent (older server): show the screens.
+  final bool? schedulesFeature;
+  final bool? runHistoryFeature;
+
   const Device({
     required this.id,
     required this.name,
@@ -53,6 +58,8 @@ class Device extends Equatable {
     this.firmwareVersion,
     this.role,
     this.memberCount = 0,
+    this.schedulesFeature,
+    this.runHistoryFeature,
   });
 
   /// Create from JSON
@@ -154,6 +161,8 @@ class Device extends Equatable {
       firmwareVersion: json['firmwareVersion'] as String?,
       role: json['role'] as String?,
       memberCount: (json['memberCount'] as num?)?.toInt() ?? 0,
+      schedulesFeature: json['features'] is Map ? (json['features'] as Map)['schedules'] as bool? : null,
+      runHistoryFeature: json['features'] is Map ? (json['features'] as Map)['runHistory'] as bool? : null,
     );
   }
 
@@ -184,6 +193,11 @@ class Device extends Equatable {
       'online': online,
       if (firmwareVersion != null) 'firmwareVersion': firmwareVersion,
       if (role != null) 'role': role,
+      if (schedulesFeature != null || runHistoryFeature != null)
+        'features': {
+          if (schedulesFeature != null) 'schedules': schedulesFeature,
+          if (runHistoryFeature != null) 'runHistory': runHistoryFeature,
+        },
       'memberCount': memberCount,
     };
   }
@@ -281,6 +295,8 @@ class Device extends Equatable {
     String? firmwareVersion,
     String? role,
     int? memberCount,
+    bool? schedulesFeature,
+    bool? runHistoryFeature,
   }) {
     return Device(
       id: id ?? this.id,
@@ -302,6 +318,8 @@ class Device extends Equatable {
       firmwareVersion: firmwareVersion ?? this.firmwareVersion,
       role: role ?? this.role,
       memberCount: memberCount ?? this.memberCount,
+      schedulesFeature: schedulesFeature ?? this.schedulesFeature,
+      runHistoryFeature: runHistoryFeature ?? this.runHistoryFeature,
     );
   }
 
@@ -326,6 +344,8 @@ class Device extends Equatable {
         firmwareVersion,
         role,
         memberCount,
+        schedulesFeature,
+        runHistoryFeature,
       ];
 
   @override

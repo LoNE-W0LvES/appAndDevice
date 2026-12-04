@@ -115,6 +115,15 @@ class AppConfig {
   // No-account QR mode (header: "Authorization: AppCode ac_...")
   static const String appDeviceEndpoint = '$apiPrefix/app/device';
   static const String appDeviceControlEndpoint = '$apiPrefix/app/device/control';
+  static const String appDeviceSchedulesEndpoint = '$apiPrefix/app/device/schedules';
+  static String appDeviceScheduleEndpoint(String id) => '$appDeviceSchedulesEndpoint/$id';
+  static const String appDeviceRunsEndpoint = '$apiPrefix/app/device/runs';
+  static const String appDeviceConfigEndpoint = '$apiPrefix/app/device/config';
+
+  /// Device settings for on-device schedules (names agreed with the firmware)
+  static const String pumpModeKey = 'pumpMode'; // level | schedule | both
+  static const String scheduleLevelKey = 'scheduleLevel'; // % for "both"
+  static const String scheduleLongRunKey = 'scheduleLongRun'; // scheduled runs skip the 45-min cap
 
   // ============================================================
   // 🔐 SESSION & STORAGE KEYS (Do not modify unless you know what you're doing)

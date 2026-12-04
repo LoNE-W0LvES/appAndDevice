@@ -166,6 +166,32 @@ class LocalAccessService {
     return response;
   }
 
+  final Map<String, DateTime> _timeSentAt = {};
+
+  /// Send the phone's clock to the device (it has no battery clock; without
+  /// a valid time it pauses schedules). Done whenever the app reaches the
+  /// device locally, at most every 10 minutes unless [force].
+  /// The device ignores it if it synced from the internet in the last 6 h.
+  /// Returns the device's answer ({success, clockSet, note?, source}) or null.
+  Future<Map<String, dynamic>?> syncTime(String host, String? deviceId, {bool force = false}) async {
+    final key = deviceId ?? 'host_$host';
+    final last = _timeSentAt[key];
+    if (!force && last != null && DateTime.now().difference(last) < const Duration(minutes: 10)) return null;
+    _timeSentAt[key] = DateTime.now();
+    try {
+      final now = DateTime.now();
+      final r = await request(host, deviceId, 'POST', 'time', data: {
+        'epochMs': now.millisecondsSinceEpoch,
+        'utcOffsetMin': now.timeZoneOffset.inMinutes,
+      });
+      if (r.data is Map) return Map<String, dynamic>.from(r.data as Map);
+    } catch (e) {
+      // Older firmware has no /time; never block the caller
+      AppConfig.offlineLog('[LOCAL] time sync failed: $e');
+    }
+    return null;
+  }
+
   /// Get a token from the device's pairing window (setup flow).
   /// Returns false when pairing is closed.
   Future<bool> pair(String host, {String? deviceId}) async {
