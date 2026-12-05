@@ -1,8 +1,5 @@
-import 'dart:convert';
-import 'package:shared_preferences/shared_preferences.dart';
 import '../config/app_config.dart';
 import '../models/device.dart';
-import '../models/device_config_parameter.dart';
 import 'api_client.dart';
 import 'offline_mode_service.dart';
 import '../utils/api_exception.dart';
@@ -12,9 +9,8 @@ import '../utils/api_exception.dart';
 /// - GET   /api/devices?page=&limit=&search=&projectId=&assignedOnly=true
 ///         -> {data: [device], page, totalPages}
 /// - GET   /api/devices/{id}  ({id} = Mongo id, the device's "id" field)
-/// - PATCH /api/devices/{id}  {controlData|deviceConfig: {key: {value}}}
-///         merges per key and returns the updated device. The server pushes
-///         the change to the device over MQTT itself.
+///         with sections[], schema and utcOffsetMin
+/// - POST  /api/devices/{id}/data  {section, values}: see AccountSectionSource
 class DeviceService {
   final ApiClient _apiClient = ApiClient();
   final OfflineModeService _offlineModeService = OfflineModeService();
@@ -84,42 +80,7 @@ class DeviceService {
   Future<Device> getDevice(String id) async {
     await _ensureOnline();
     final response = await _apiClient.get('${AppConfig.devicesEndpoint}/$id');
-    final device = _parseDevice(response.data);
-    await _cacheDeviceConfig(device.deviceId, device.deviceConfig);
-    return device;
-  }
-
-  /// PATCH only the given fields. Values are wrapped as {key: {value}}.
-  Future<Device> patchDevice(
-    String id, {
-    Map<String, dynamic>? controlValues,
-    Map<String, dynamic>? configValues,
-  }) async {
-    await _ensureOnline();
-    final body = <String, dynamic>{
-      if (controlValues != null && controlValues.isNotEmpty)
-        'controlData': controlValues.map((k, v) => MapEntry(k, {'value': v})),
-      if (configValues != null && configValues.isNotEmpty)
-        'deviceConfig': configValues.map((k, v) => MapEntry(k, {'value': v})),
-    };
-    final response = await _apiClient.patch('${AppConfig.devicesEndpoint}/$id', data: body);
     return _parseDevice(response.data);
-  }
-
-  /// Update a single control value
-  Future<Device> updateSingleControl(String id, String controlKey, dynamic value) {
-    return patchDevice(id, controlValues: {controlKey: value});
-  }
-
-  /// Update the changed config fields only
-  Future<Device> updateDeviceConfig(
-    String id,
-    Map<String, DeviceConfigParameter> changedConfig,
-  ) {
-    return patchDevice(
-      id,
-      configValues: changedConfig.map((k, v) => MapEntry(k, v.value)),
-    );
   }
 
   Device _parseDevice(dynamic data) {
@@ -209,17 +170,6 @@ class DeviceService {
     );
     final data = response.data;
     return data is Map<String, dynamic> ? data : <String, dynamic>{};
-  }
-
-  /// Cache device config for offline use
-  Future<void> _cacheDeviceConfig(String deviceId, Map<String, DeviceConfigParameter> config) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final configJson = config.map((key, value) => MapEntry(key, value.toJson()));
-      await prefs.setString('device_config_$deviceId', jsonEncode(configJson));
-    } catch (e) {
-      AppConfig.errorLog('Failed to cache device config', error: e);
-    }
   }
 }
 

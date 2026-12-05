@@ -6,17 +6,13 @@ import '../models/device.dart';
 import '../providers/device_provider.dart';
 import '../providers/mdns_provider.dart';
 import '../providers/offline_provider.dart';
-import '../services/offline_device_service.dart';
-import '../services/schedule_backend.dart';
+import '../services/section_source.dart';
 import '../utils/api_exception.dart';
-import '../widgets/dynamic_fields.dart';
-import '../widgets/tank_gauge.dart';
+import '../widgets/section_view.dart';
 import '../widgets/ui.dart';
-import 'device_schedules_screen.dart';
 import 'device_settings_screen.dart';
 
-/// Device dashboard. Built from the device's own fields (any project);
-/// shows the water tank view when the device reports a "waterLevel".
+/// Device page: one tab per project section (any project).
 ///
 /// Live data: LOCAL device API when found on the network, else the HTTPS
 /// API, polled every [AppConfig.livePollSeconds] while the screen is open.
@@ -30,13 +26,9 @@ class WaterTankControlScreen extends StatefulWidget {
 class _WaterTankControlScreenState extends State<WaterTankControlScreen> with WidgetsBindingObserver {
   Timer? _refreshTimer;
   bool _polling = false;
-  final Set<String> _busyControls = {};
   String? _banner; // connection / pairing notes
   bool _activationChecked = false;
   bool _notActivated = false;
-
-  // Keys drawn by the tank view, not repeated in the readings
-  static const _tankTelemetryKeys = {'waterLevel', 'pumpStatus'};
 
   @override
   void initState() {
@@ -104,32 +96,6 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen> with Wi
     }
   }
 
-  /// Send one control change (optimistic), then refresh
-  Future<void> _setControl(Device device, String key, dynamic value) async {
-    final deviceProvider = context.read<DeviceProvider>();
-    final service = context.read<OfflineProvider>().service;
-    final old = device.controlData[key];
-    if (old != null) {
-      deviceProvider.setSelectedDevice(device.copyWith(
-        controlData: {...device.controlData, key: old.copyWith(value: value)},
-      ));
-    }
-    setState(() => _busyControls.add(key));
-
-    try {
-      final target = await service.updateControl(device, key, value);
-      if (target == UpdateTarget.queued && mounted) {
-        toast(context, 'Saved. It will be sent when the connection is back.');
-      }
-      await _poll();
-    } on ApiException catch (e) {
-      deviceProvider.setSelectedDevice(device); // revert
-      if (mounted) toast(context, e.message, error: true);
-    } finally {
-      if (mounted) setState(() => _busyControls.remove(key));
-    }
-  }
-
   void _toggleMode(MdnsProvider mdns, Device device) {
     final nowLocal = mdns.toggleMode(device.deviceId);
     toast(
@@ -188,140 +154,73 @@ class _WaterTankControlScreenState extends State<WaterTankControlScreen> with Wi
               );
             }
             if (device == null) return const EmptyState(icon: Icons.devices_other, title: 'No device selected');
-            return RefreshIndicator(onRefresh: _poll, child: _dashboard(device));
+            if (!device.sections.isEmpty) return _sectionsView(device, deviceProvider);
+            return RefreshIndicator(onRefresh: _poll, child: _noData(device));
           }(),
         );
       },
     );
   }
 
-  Widget _dashboard(Device device) {
-    final telemetry = device.getVisibleTelemetry();
-    final hasTank = telemetry.containsKey('waterLevel');
-
-    final readings = telemetry.entries
-        .where((e) => !(hasTank && _tankTelemetryKeys.contains(e.key)))
-        .map((e) => FieldView(
-              key: e.key,
-              label: FieldView.niceLabel(e.key, e.value.label),
-              type: e.value.type,
-              value: e.value.value,
-              unit: e.value.unit,
-            ))
-        .toList();
-
-    final controls = device
-        .getUserControls()
-        .entries
-        .map((e) => FieldView(
-              key: e.key,
-              label: FieldView.niceLabel(e.key, e.value.label),
-              type: e.value.type,
-              value: e.value.value,
-              unit: e.value.unit,
-              options: e.value.options,
-            ))
-        .toList();
-
-    final status = [
-      device.isOnline ? 'Online' : device.getStatusText(),
-      if (device.projectName != null || device.projectCode != null) device.projectName ?? device.projectCode!,
-    ].join(' · ');
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
-      children: [
-        Row(
-          children: [
-            StatusDot(deviceStatusColor(device)),
-            const SizedBox(width: 8),
-            Expanded(child: Text(status, style: Theme.of(context).textTheme.bodySmall)),
-          ],
-        ),
-        if (_notActivated) ...[
-          const SizedBox(height: 12),
-          const Notice(
-            'Not activated: this device has no key yet, so it cannot reach the cloud. '
-            'Set it up over USB on the IoT Hub website (device page, "USB setup").',
-            tone: NoticeTone.warn,
-          ),
-        ],
-        if (_banner != null) ...[
-          const SizedBox(height: 12),
-          Notice(_banner!, tone: NoticeTone.warn),
-        ],
-        if (hasTank) ...[
-          const SizedBox(height: 16),
-          _tank(device),
-        ],
-        if (readings.isNotEmpty) ...[
-          const SectionLabel('Readings'),
-          TelemetryGrid(fields: readings),
-        ],
-        if (controls.isNotEmpty)
-          Group(
-            title: 'Controls',
-            children: controls
-                .map((f) => ControlRow(
-                      field: f,
-                      busy: _busyControls.contains(f.key),
-                      onChanged: (v) => _setControl(device, f.key, v),
-                    ))
-                .toList(),
-          ),
-        // On the same WiFi / hotspot: pump schedules kept on the device itself
-        if (device.schedulesFeature != false &&
-            context.watch<MdnsProvider>().isUsingLocal(device.deviceId) &&
-            device.localIp != null)
-          Group(children: [
-            ListTile(
-              leading: const Icon(Icons.schedule),
-              title: const Text('Schedules'),
-              subtitle: const Text('Pump times, kept on the device'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => _openLocalSchedules(device, controls),
-            ),
-          ]),
-        if (readings.isEmpty && controls.isEmpty && !hasTank)
-          const Padding(
-            padding: EdgeInsets.only(top: 48),
-            child: EmptyState(
-              icon: Icons.sensors_off_outlined,
-              title: 'No data yet',
-              message: 'This device has not reported anything.',
-            ),
-          ),
+  /// IoTMQTT 3 projects: one tab per section. Values come from the device
+  /// itself in Local mode (GET /s), else from the server.
+  Widget _sectionsView(Device device, DeviceProvider provider) {
+    final set = device.sections;
+    final local = set.fromDevice && device.localIp != null
+        ? LocalSectionSource(host: device.localIp!, deviceId: device.deviceId)
+        : null;
+    return SectionTabs(
+      set: set,
+      source: local ?? AccountSectionSource(device.id),
+      canEdit: true, // the server answers 403 without "manage" access
+      onRefresh: _poll,
+      onChanged: (fresh) => provider.setSelectedDevice(device.copyWith(sections: fresh)),
+      onSendClock: local == null
+          ? null
+          : () async {
+              final note = await local.sendClock();
+              if (mounted && note != null) toast(context, note, error: true);
+              await _poll();
+            },
+      header: [
+        _statusRow(device),
+        if (_notActivated) ...[const SizedBox(height: 12), const Notice(_notActivatedText, tone: NoticeTone.warn)],
+        if (_banner != null) ...[const SizedBox(height: 12), Notice(_banner!, tone: NoticeTone.warn)],
+        const SizedBox(height: 4),
       ],
     );
   }
 
-  void _openLocalSchedules(Device device, List<FieldView> controls) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => DeviceSchedulesScreen(
-          backend: LocalScheduleBackend(host: device.localIp!, deviceId: device.deviceId),
-          deviceName: device.name,
-          controls: controls,
-          canControl: true,
-        ),
-      ),
+  static const _notActivatedText = 'Not activated: this device has no key yet, so it cannot reach the cloud. '
+      'Set it up over USB on the IoT Hub website (device page, "USB setup").';
+
+  Widget _statusRow(Device device) {
+    final status = [
+      device.isOnline ? 'Online' : device.getStatusText(),
+      if (device.projectName != null || device.projectCode != null) device.projectName ?? device.projectCode!,
+    ].join(' · ');
+    return Row(
+      children: [
+        StatusDot(deviceStatusColor(device)),
+        const SizedBox(width: 8),
+        Expanded(child: Text(status, style: Theme.of(context).textTheme.bodySmall)),
+      ],
     );
   }
 
-  Widget _tank(Device device) {
-    final level = device.telemetryData['waterLevel']?.numberValue ?? 0.0;
-    final pumpOn = (device.telemetryData['pumpStatus']?.numberValue ?? 0) > 0 ||
-        (device.controlData['pumpSwitch']?.boolValue ?? false);
-    final upper = device.deviceConfig['upperThreshold'];
-    final lower = device.deviceConfig['lowerThreshold'];
-    final both = upper != null && lower != null;
-
-    return TankGauge(
-      level: level,
-      pumpOn: pumpOn,
-      lower: both ? lower.numberValue : null,
-      upper: both ? upper.numberValue : null,
+  /// The project has no sections yet (or the device has not been loaded)
+  Widget _noData(Device device) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
+      children: [
+        _statusRow(device),
+        if (_notActivated) ...[const SizedBox(height: 12), const Notice(_notActivatedText, tone: NoticeTone.warn)],
+        if (_banner != null) ...[const SizedBox(height: 12), Notice(_banner!, tone: NoticeTone.warn)],
+        const Padding(
+          padding: EdgeInsets.only(top: 48),
+          child: EmptyState(icon: Icons.sensors_off_outlined, title: 'No data yet'),
+        ),
+      ],
     );
   }
 }

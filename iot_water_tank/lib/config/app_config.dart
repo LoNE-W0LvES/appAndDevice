@@ -114,16 +114,11 @@ class AppConfig {
 
   // No-account QR mode (header: "Authorization: AppCode ac_...")
   static const String appDeviceEndpoint = '$apiPrefix/app/device';
-  static const String appDeviceControlEndpoint = '$apiPrefix/app/device/control';
-  static const String appDeviceSchedulesEndpoint = '$apiPrefix/app/device/schedules';
-  static String appDeviceScheduleEndpoint(String id) => '$appDeviceSchedulesEndpoint/$id';
-  static const String appDeviceRunsEndpoint = '$apiPrefix/app/device/runs';
-  static const String appDeviceConfigEndpoint = '$apiPrefix/app/device/config';
-
-  /// Device settings for on-device schedules (names agreed with the firmware)
-  static const String pumpModeKey = 'pumpMode'; // level | schedule | both
-  static const String scheduleLevelKey = 'scheduleLevel'; // % for "both"
-  static const String scheduleLongRunKey = 'scheduleLongRun'; // scheduled runs skip the 45-min cap
+  // Project sections (IoTMQTT 3): save, history
+  static const String appDeviceDataEndpoint = '$apiPrefix/app/device/data';
+  static const String appDeviceHistoryEndpoint = '$apiPrefix/app/device/history';
+  static String deviceDataEndpoint(String id) => '$devicesEndpoint/$id/data';
+  static String deviceHistoryEndpoint(String id) => '$devicesEndpoint/$id/history';
 
   // ============================================================
   // 🔐 SESSION & STORAGE KEYS (Do not modify unless you know what you're doing)
@@ -139,23 +134,6 @@ class AppConfig {
   static const String appCodesKey = 'app_codes';
   static const String offlineModeKey = 'offline_mode_enabled';
   static const String offlineDevicesKey = 'offline_devices';
-
-  // ============================================================
-  // ⚙️ SYSTEM CONTROL KEYS
-  // ============================================================
-
-  /// Keys that are system-managed and never shown in the UI
-  static const List<String> systemControlKeys = [
-    'force_update',
-    'config_update',
-    'auto_update',
-    'Status',
-  ];
-
-  /// Check if a key is a system key (hidden from the UI)
-  static bool isSystemControl(String key) {
-    return systemControlKeys.contains(key);
-  }
 
   // ============================================================
   // 🔗 HELPER METHODS

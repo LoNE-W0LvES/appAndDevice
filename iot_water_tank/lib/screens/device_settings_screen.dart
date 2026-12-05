@@ -10,7 +10,6 @@ import '../services/offline_mode_service.dart';
 import '../theme/app_themes.dart';
 import '../utils/api_exception.dart';
 import '../widgets/ui.dart';
-import 'device_config_edit_screen.dart';
 import 'device_people_screen.dart';
 import 'water_tank_control_screen.dart';
 import 'wifi_setup_screen.dart';
@@ -159,11 +158,6 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
     }
   }
 
-  void _openConfig() {
-    final current = context.read<DeviceProvider>().selectedDevice ?? device;
-    Navigator.push(context, MaterialPageRoute(builder: (_) => DeviceConfigEditScreen(device: current)));
-  }
-
   @override
   Widget build(BuildContext context) {
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
@@ -173,7 +167,6 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
         : found != null
             ? '$found (found on network)'
             : 'Not found on this network';
-    final configCount = device.getVisibleConfig().length;
 
     return Scaffold(
       appBar: AppBar(
@@ -266,15 +259,8 @@ class _DeviceSettingsScreenState extends State<DeviceSettingsScreen> {
             ],
           ),
           Group(
-            title: 'Configuration',
+            title: 'Data',
             children: [
-              ListTile(
-                title: const Text('Device configuration'),
-                subtitle: Text(configCount == 0 ? 'Nothing to configure' : '$configCount setting${configCount == 1 ? '' : 's'}'),
-                trailing: configCount == 0 ? null : const Icon(Icons.chevron_right),
-                enabled: configCount > 0,
-                onTap: configCount == 0 ? null : _openConfig,
-              ),
               ListTile(
                 title: const Text('Clear cached data'),
                 subtitle: const Text('Use this if the app shows old or wrong values'),

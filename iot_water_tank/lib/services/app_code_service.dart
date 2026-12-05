@@ -2,10 +2,8 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../config/app_config.dart';
-import '../models/device_schedule.dart';
-import '../models/run_history.dart';
+import '../models/device_section.dart';
 import '../utils/api_exception.dart';
-import '../widgets/dynamic_fields.dart';
 import 'local_access_service.dart';
 
 /// A device as seen with an app code (no account)
@@ -18,13 +16,9 @@ class AppCodeDevice {
   final String? firmwareVersion;
   final bool canControl;
   final String? deviceId;
-  final List<FieldView> telemetry;
-  final List<FieldView> controls;
-  final List<FieldView> settings;
 
-  /// Project switches on the website. Older servers send none: show both.
-  final bool schedulesEnabled;
-  final bool runHistoryEnabled;
+  /// Project-defined sections: all of the device's data (empty: no data yet)
+  final SectionSet sections;
 
   AppCodeDevice({
     required this.name,
@@ -35,33 +29,11 @@ class AppCodeDevice {
     this.firmwareVersion,
     required this.canControl,
     this.deviceId,
-    required this.telemetry,
-    required this.controls,
-    required this.settings,
-    this.schedulesEnabled = true,
-    this.runHistoryEnabled = true,
+    this.sections = const SectionSet(sections: []),
   });
 
   factory AppCodeDevice.fromJson(Map<String, dynamic> json) {
-    List<FieldView> fields(dynamic list, {String? forceType}) {
-      if (list is! List) return [];
-      return list.whereType<Map>().where((m) => m['key'] != null).map((m) {
-        final key = m['key'].toString();
-        final value = m['value'];
-        return FieldView(
-          key: key,
-          label: FieldView.niceLabel(key, m['label'] as String?),
-          type: forceType ??
-              (m['type'] as String? ?? (value is bool ? 'boolean' : value is num ? 'number' : 'string')),
-          value: value,
-          unit: m['unit'] as String?,
-          options: m['options'] is List ? (m['options'] as List).map((e) => e.toString()).toList() : null,
-        );
-      }).where((f) => !AppConfig.isSystemControl(f.key)).toList();
-    }
-
     final project = json['project'];
-    final features = json['features'];
     return AppCodeDevice(
       name: json['name'] as String? ?? 'Device',
       projectName: project is Map ? project['name'] as String? : null,
@@ -71,11 +43,7 @@ class AppCodeDevice {
       firmwareVersion: json['firmwareVersion'] as String?,
       canControl: json['canControl'] == true,
       deviceId: json['deviceId'] as String?,
-      telemetry: fields(json['telemetry']),
-      controls: fields(json['controls']),
-      settings: fields(json['settings']),
-      schedulesEnabled: features is Map ? features['schedules'] != false : true,
-      runHistoryEnabled: features is Map ? features['runHistory'] != false : true,
+      sections: SectionSet.fromJson(json),
     );
   }
 }
@@ -85,16 +53,16 @@ class SavedAppCode {
   final String code;
   final String name;
   final String? deviceId; // lets the app reach the device locally without internet
-  final bool schedules; // project switch, as last seen online
-  SavedAppCode(this.code, this.name, [this.deviceId, this.schedules = true]);
+  SavedAppCode(this.code, this.name, [this.deviceId]);
 
   Map<String, dynamic> toJson() =>
-      {'code': code, 'name': name, if (deviceId != null) 'deviceId': deviceId, 'schedules': schedules};
+      {'code': code, 'name': name, if (deviceId != null) 'deviceId': deviceId};
 }
 
 /// No-account QR mode.
 /// GET  /api/app/device          (header "Authorization: AppCode ac_...")
-/// POST /api/app/device/control  {"field": key, "value": v}
+/// POST /api/app/device/data     {section, values}
+/// GET  /api/app/device/history  ?section=&field=&hours=
 /// Errors: 401 code missing, 404 code no longer valid, 403 view only,
 /// 429 rate limited (poll every few seconds at most).
 class AppCodeService {
@@ -139,100 +107,36 @@ class AppCodeService {
     }
   }
 
-  Future<void> sendControl(String code, String field, dynamic value) async {
+  // ---- Sections (IoTMQTT 3) -------------------------------------------------
+  // Errors come as {"error": "human message"}. Writes need canControl.
+
+  /// POST {section, values}: only "both" fields. Reply {success, values}.
+  Future<dynamic> postData(String code, String section, Map<String, dynamic> values) async {
     try {
-      await _dio.post(
-        AppConfig.appDeviceControlEndpoint,
-        data: {'field': field, 'value': value},
+      final r = await _dio.post(
+        AppConfig.appDeviceDataEndpoint,
+        data: {'section': section, 'values': values},
         options: _auth(code).copyWith(contentType: 'application/json'),
       );
-    } on DioException catch (e) {
-      throw _error(e);
-    }
-  }
-
-  /// Change one device setting (reaches the device like a website change).
-  /// 400 unknown setting / bad value, 403 view only.
-  Future<void> setConfig(String code, String field, dynamic value) async {
-    try {
-      await _dio.post(
-        AppConfig.appDeviceConfigEndpoint,
-        data: {'field': field, 'value': value},
-        options: _auth(code).copyWith(contentType: 'application/json'),
-      );
+      return r.data;
     } on DioException catch (e) {
       throw _error(e, feature: true);
     }
   }
 
-  // ---- Schedules ------------------------------------------------------------
-  // Writes need canControl (else 403). Errors come as {"error": "human message"}.
-
-  Future<ScheduleList> getSchedules(String code) async {
+  /// {field, total, points: [{t, v}]} for a "device" field
+  Future<dynamic> getHistory(String code, String section, String field, int hours) async {
     try {
-      final response = await _dio.get(AppConfig.appDeviceSchedulesEndpoint, options: _auth(code));
-      return ScheduleList.fromJson(_map(response.data));
+      final r = await _dio.get(AppConfig.appDeviceHistoryEndpoint,
+          queryParameters: {'section': section, 'field': field, 'hours': hours}, options: _auth(code));
+      return r.data;
     } on DioException catch (e) {
       throw _error(e, feature: true);
     }
   }
 
-  /// body: field, value, hour, minute, days, durationMin?, label?
-  Future<void> createSchedule(String code, Map<String, dynamic> body) async {
-    try {
-      await _dio.post(AppConfig.appDeviceSchedulesEndpoint,
-          data: body, options: _auth(code).copyWith(contentType: 'application/json'));
-    } on DioException catch (e) {
-      throw _error(e, feature: true);
-    }
-  }
-
-  /// body: any create field, plus enabled
-  Future<void> updateSchedule(String code, String id, Map<String, dynamic> body) async {
-    try {
-      await _dio.patch(AppConfig.appDeviceScheduleEndpoint(id),
-          data: body, options: _auth(code).copyWith(contentType: 'application/json'));
-    } on DioException catch (e) {
-      throw _error(e, feature: true);
-    }
-  }
-
-  Future<void> deleteSchedule(String code, String id) async {
-    try {
-      await _dio.delete(AppConfig.appDeviceScheduleEndpoint(id), options: _auth(code));
-    } on DioException catch (e) {
-      throw _error(e, feature: true);
-    }
-  }
-
-  // ---- Run history ----------------------------------------------------------
-
-  /// [days] is 1, 7 or 30. [field] null = the server's default.
-  Future<RunHistory> getRuns(String code, {int days = 1, String? field}) async {
-    try {
-      final response = await _dio.get(
-        AppConfig.appDeviceRunsEndpoint,
-        queryParameters: {'days': days, if (field != null) 'field': field},
-        options: _auth(code),
-      );
-      return RunHistory.fromJson(_map(response.data));
-    } on DioException catch (e) {
-      throw _error(e, feature: true);
-    }
-  }
-
-  /// ApiException.data marker: the project has this feature turned off
-  static const String featureOff = 'feature_off';
-
-  static bool isFeatureOff(Object e) => e is ApiException && e.data == featureOff;
-
-  Map<String, dynamic> _map(dynamic data) {
-    if (data is! Map) throw ApiException(message: 'Unexpected response from server');
-    return Map<String, dynamic>.from(data);
-  }
-
-  /// [feature]: schedules/runs calls, where a 404 may mean "not on this
-  /// server yet" or "schedule gone" rather than an invalid QR code.
+  /// [feature]: section calls, where a 404 is about the request (unknown
+  /// section or field), not an invalid QR code.
   ApiException _error(DioException e, {bool feature = false}) {
     final status = e.response?.statusCode;
     final data = e.response?.data;
@@ -243,15 +147,11 @@ class AppCodeService {
       case 404:
         if (feature) {
           return ApiException(
-              message: serverMsg ?? 'Not available yet. The server needs an update for this feature.',
+              message: serverMsg ?? 'Not available on this server.',
               statusCode: 404);
         }
         return ApiException(message: 'This QR code is no longer valid. Ask the owner for a new one.', statusCode: 404);
       case 403:
-        // Feature switched off for the project: callers hide it, not an error
-        if (feature && serverMsg != null && serverMsg.toLowerCase().contains('turned off')) {
-          return ApiException(message: serverMsg, statusCode: 403, data: featureOff);
-        }
         return ApiException(message: serverMsg ?? 'This code is view only.', statusCode: 403);
       case 429:
         return ApiException(message: 'Too many requests. Slowing down.', statusCode: 429);
@@ -271,16 +171,16 @@ class AppCodeService {
       return (jsonDecode(raw) as List)
           .whereType<Map>()
           .map((m) => SavedAppCode(
-              m['code'] as String, m['name'] as String? ?? 'Device', m['deviceId'] as String?, m['schedules'] != false))
+              m['code'] as String, m['name'] as String? ?? 'Device', m['deviceId'] as String?))
           .toList();
     } catch (_) {
       return [];
     }
   }
 
-  Future<void> saveCode(String code, String name, {String? deviceId, bool schedules = true}) async {
+  Future<void> saveCode(String code, String name, {String? deviceId}) async {
     final list = (await savedCodes()).where((c) => c.code != code).toList()
-      ..insert(0, SavedAppCode(code, name, deviceId, schedules));
+      ..insert(0, SavedAppCode(code, name, deviceId));
     await _storage.write(
       key: AppConfig.appCodesKey,
       value: jsonEncode(list.map((c) => c.toJson()).toList()),
