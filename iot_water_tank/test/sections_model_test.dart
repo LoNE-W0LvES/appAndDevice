@@ -25,6 +25,10 @@ Map<String, dynamic> sampleDevice() => {
             {'key': 'quiet', 'label': 'Quiet from', 'type': 'time', 'access': 'both', 'value': 1320},
             {'key': 'maxRun', 'label': 'Max run', 'type': 'duration', 'access': 'both', 'min': 60, 'max': 7200, 'value': 2700},
             {'key': 'watts', 'label': 'Pump power', 'type': 'number', 'access': 'both', 'unit': 'W', 'value': 750},
+            {
+              'key': 'size', 'label': 'Tank size', 'type': 'number', 'access': 'server', 'unit': 'L',
+              'decimals': 1, 'help': 'Litres when full', 'history': true, 'value': 1000,
+            },
           ],
         },
         {
@@ -84,6 +88,24 @@ void main() {
       expect(d.online, isTrue);
       expect(d.sections.isEmpty, isTrue);
       expect(Device.fromJson(const {'id': 'x', 'deviceId': 'wt-1', 'status': 'offline'}).online, isFalse);
+    });
+
+    test('server fields, decimals, help, history', () {
+      final set = AppCodeDevice.fromJson(sampleDevice()).sections;
+      final size = set.fieldByKey('size')!;
+      expect(size.editable, isTrue);
+      expect(size.onDevice, isFalse);
+      expect(size.help, 'Litres when full');
+      expect(size.keepsHistory, isTrue);
+      expect(size.displayValue, '1000.0 L');
+      expect(set.fieldByKey('level')!.keepsHistory, isTrue); // device field default
+      expect(set.fieldByKey('upper')!.keepsHistory, isFalse); // others default off
+      expect(formatNumber(3), '3');
+      expect(formatNumber(3.14159), '3.14');
+      expect(formatNumber(2.5), '2.5');
+      expect(formatNumber(2, 2), '2.00');
+      final again = SectionField.fromJson(size.toJson());
+      expect([again.decimals, again.help, again.history, again.access], [1, 'Litres when full', true, 'server']);
     });
 
     test('value checks', () {

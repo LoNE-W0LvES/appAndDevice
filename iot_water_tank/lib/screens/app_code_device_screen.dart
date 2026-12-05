@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../config/app_config.dart';
+import '../config/build_config.dart';
 import '../models/device_section.dart';
 import '../providers/mdns_provider.dart';
 import '../services/app_code_service.dart';
@@ -86,6 +87,14 @@ class _AppCodeDeviceScreenState extends State<AppCodeDeviceScreen> with WidgetsB
     try {
       final device = await _service.getDevice(widget.appCode);
       if (!mounted) return;
+      // An app built for one project opens only that project's devices
+      final only = BuildConfig.current.projectCode;
+      if (only != null && device.projectCode != null && device.projectCode != only) {
+        _fatal = true;
+        await _service.removeCode(widget.appCode);
+        if (mounted) setState(() => _error = 'This device is for another app.');
+        return;
+      }
       setState(() {
         _device = device;
         _sections = device.sections.isEmpty ? null : device.sections;

@@ -28,6 +28,11 @@ class FakeSource extends SectionSource {
         ],
       });}
 
+class LocalFake extends FakeSource {
+  @override
+  bool get isLocal => true;
+}
+
 void main() {
   late FakeSource source;
   late SectionSet set;
@@ -39,12 +44,12 @@ void main() {
     addTearDown(tester.view.reset);
   }
 
-  Widget app({bool canEdit = true}) => MaterialApp(
+  Widget app({bool canEdit = true, SectionSource? using}) => MaterialApp(
         home: StatefulBuilder(
           builder: (context, setState) => Scaffold(
             body: SectionTabs(
               set: set,
-              source: source,
+              source: using ?? source,
               canEdit: canEdit,
               onRefresh: () async {},
               onChanged: (s) => setState(() => set = s),
@@ -139,6 +144,33 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(HistoryChart), findsOneWidget);
     expect(find.text('3 readings'), findsOneWidget);
+  });
+
+  testWidgets('server field: help shown, editable online, chart button', (tester) async {
+    phone(tester);
+    await tester.pumpWidget(app());
+    expect(find.text('Litres when full'), findsOneWidget);
+    expect(find.text('1000.0 L'), findsOneWidget);
+    await tester.tap(find.byTooltip('History'));
+    await tester.pumpAndSettle();
+    expect(find.byType(HistoryChart), findsOneWidget);
+    Navigator.of(tester.element(find.byType(HistoryChart))).pop();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tank size'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '1200');
+    await tester.tap(find.text('Set'));
+    await tester.pumpAndSettle();
+    expect(source.saved.single, {'section': 'tank', 'size': 1200});
+  });
+
+  testWidgets('talking to the device: server fields cannot be changed', (tester) async {
+    phone(tester);
+    await tester.pumpWidget(app(using: LocalFake()));
+    expect(find.textContaining('Change it online'), findsOneWidget);
+    await tester.tap(find.text('Tank size'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsNothing);
   });
 
   testWidgets('view only: no editing, a note says so', (tester) async {

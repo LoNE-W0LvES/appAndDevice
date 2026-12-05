@@ -1,0 +1,10 @@
+{
+  "format": "iot-hub-app",
+  "version": 1,
+  "app": { "name": "IoT Hub", "packageId": "com.example.iot_water_tank", "versionName": "1.0.0", "versionCode": 1 },
+  "server": { "baseUrl": "https://iot-hub.mooo.com" },
+  "signIn": { "account": true, "qr": true, "signUp": true },
+  "theme": { "mode": "dark" },
+  "home": { "menu": [ { "id": "devices", "type": "devices", "label": "Devices", "icon": "devices" } ] },
+  "polling": { "deviceSec": 4, "listSec": 60, "qrSec": 5 }
+}

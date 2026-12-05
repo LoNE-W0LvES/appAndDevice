@@ -16,7 +16,10 @@ enum _Sort { name, status, lastSeen }
 /// Home: the user's devices with search, sort and project filter.
 /// Tap a device to open it, long-press for its settings.
 class DeviceListScreen extends StatefulWidget {
-  const DeviceListScreen({super.key});
+  /// False when Settings is its own page in the home menu
+  final bool showSettingsButton;
+
+  const DeviceListScreen({super.key, this.showSettingsButton = true});
 
   @override
   State<DeviceListScreen> createState() => _DeviceListScreenState();
@@ -108,6 +111,7 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
           ],
         ),
         actions: [
+          if (widget.showSettingsButton)
           IconButton(
             icon: const Icon(Icons.settings_outlined),
             tooltip: 'Settings',

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../config/build_config.dart';
 
 /// One small design system for the whole app: neutral surfaces, hairline
 /// borders, one accent colour, three status colours. Light and dark.
@@ -18,8 +19,9 @@ class AppThemes {
         border: const Color(0xFFE6E6E9),
         text: const Color(0xFF16161A),
         muted: const Color(0xFF6B6B76),
-        primary: const Color(0xFF0E7490),
-        onPrimary: Colors.white,
+        primary: BuildConfig.current.primary ?? const Color(0xFF0E7490),
+        onPrimary: _on(BuildConfig.current.primary, Colors.white),
+        secondary: BuildConfig.current.accent,
       );
 
   static ThemeData get darkTheme => _build(
@@ -29,9 +31,17 @@ class AppThemes {
         border: const Color(0xFF26262B),
         text: const Color(0xFFEDEDF0),
         muted: const Color(0xFF9A9AA5),
-        primary: const Color(0xFF22D3EE),
-        onPrimary: Colors.black,
+        // Brand colour a little lighter so it reads on the dark background
+        primary: _lighter(BuildConfig.current.primary) ?? const Color(0xFF22D3EE),
+        onPrimary: _on(_lighter(BuildConfig.current.primary), Colors.black),
+        secondary: _lighter(BuildConfig.current.accent),
       );
+
+  static Color? _lighter(Color? c) => c == null ? null : Color.lerp(c, Colors.white, 0.25);
+
+  /// Text colour on [c]: black or white by brightness ([fallback] when no colour)
+  static Color _on(Color? c, Color fallback) =>
+      c == null ? fallback : (c.computeLuminance() > 0.45 ? Colors.black : Colors.white);
 
   static ThemeData _build({
     required Brightness brightness,
@@ -42,13 +52,15 @@ class AppThemes {
     required Color muted,
     required Color primary,
     required Color onPrimary,
+    Color? secondary,
   }) {
+    final second = secondary ?? primary;
     final scheme = ColorScheme(
       brightness: brightness,
       primary: primary,
       onPrimary: onPrimary,
-      secondary: primary,
-      onSecondary: onPrimary,
+      secondary: second,
+      onSecondary: secondary == null ? onPrimary : _on(second, onPrimary),
       error: bad,
       onError: Colors.white,
       surface: surface,
@@ -63,7 +75,7 @@ class AppThemes {
       surfaceContainerHighest: border,
       primaryContainer: primary.withValues(alpha: 0.12),
       onPrimaryContainer: text,
-      secondaryContainer: primary.withValues(alpha: 0.12),
+      secondaryContainer: second.withValues(alpha: 0.12),
       onSecondaryContainer: text,
       errorContainer: bad.withValues(alpha: 0.12),
       onErrorContainer: text,

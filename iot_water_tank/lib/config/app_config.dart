@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart' show kDebugMode;
+import 'build_config.dart';
 
 /// ============================================================
 /// APPLICATION CONFIGURATION
@@ -12,14 +13,17 @@ class AppConfig {
   // 🔧 QUICK SETTINGS - MODIFY THESE FOR YOUR PROJECT
   // ============================================================
 
+  // Server, name, version and polling come from the build config
+  // (assets/iot_app/config.json, written by the website per app build).
+
   /// IoT Hub server URL (HTTPS only, without trailing slash)
-  static const String baseUrl = 'https://iot-hub.mooo.com';
+  static String get baseUrl => BuildConfig.current.baseUrl;
 
   /// App display name (shown in UI)
-  static const String appName = 'IoT Hub';
+  static String get appName => BuildConfig.current.name;
 
   /// App version
-  static const String appVersion = '1.0.0';
+  static String get appVersion => BuildConfig.current.versionName;
 
   // Projects: the server is multi-project. The project of each device comes
   // from the device itself (device.projectId), never from app config.
@@ -66,13 +70,13 @@ class AppConfig {
   // only devices and the server have logins. Live data is polled instead.
 
   /// Poll interval while a device screen is open (seconds)
-  static const int livePollSeconds = 4;
+  static int get livePollSeconds => BuildConfig.current.deviceSec;
 
   /// Poll interval for the device list (seconds)
-  static const int listPollSeconds = 60;
+  static int get listPollSeconds => BuildConfig.current.listSec;
 
   /// Poll interval for the no-account QR view (seconds); 429 doubles it
-  static const int appCodePollSeconds = 5;
+  static int get appCodePollSeconds => BuildConfig.current.qrSec;
 
 
   // ============================================================

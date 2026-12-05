@@ -165,14 +165,29 @@ class _SectionTabsState extends State<SectionTabs> {
   Widget _fieldTile(BuildContext context, DeviceSection section, SectionField f) {
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     final busy = _busy.contains('${section.key}.${f.key}');
-    final editable = f.editable && widget.canEdit && !busy;
+    final editable = _canChange(f) && !busy;
     final age = f.lastModified != null ? formatAge(f.lastModified!) : null;
+    final chartable = f.keepsHistory && (f.type == 'number' || f.type == 'boolean') && !widget.source.isLocal;
+    final small = TextStyle(fontSize: 12, color: muted);
+    // Name, then help text and other notes under it
+    Widget? sub(List<String?> lines) {
+      final text = lines.whereType<String>().join('\n');
+      return text.isEmpty ? null : Text(text, style: small);
+    }
+    final chart = chartable
+        ? IconButton(
+            icon: Icon(Icons.show_chart, size: 20, color: muted),
+            tooltip: 'History',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _openHistory(section, f),
+          )
+        : null;
 
-    if (f.readOnly) {
-      final chartable = (f.type == 'number' || f.type == 'boolean') && !widget.source.isLocal;
+    if (!editable && !busy) {
+      final note = widget.source.isLocal && !f.onDevice ? 'Change it online' : null;
       return ListTile(
         title: Text(f.label),
-        subtitle: age != null ? Text('Updated $age', style: TextStyle(fontSize: 12, color: muted)) : null,
+        subtitle: sub([f.help, age != null ? 'Updated $age' : null, note]),
         trailing: Row(mainAxisSize: MainAxisSize.min, children: [
           Text(f.displayValue, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
           if (chartable) ...[const SizedBox(width: 4), Icon(Icons.show_chart, size: 18, color: muted)],
@@ -186,13 +201,18 @@ class _SectionTabsState extends State<SectionTabs> {
       case 'boolean':
         return ListTile(
           title: Text(f.label),
-          trailing: busy ? spinner : Switch(value: f.boolValue, onChanged: editable ? (v) => _save(section, f, v) : null),
+          subtitle: sub([f.help]),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            if (chart != null) chart,
+            busy ? spinner : Switch(value: f.boolValue, onChanged: editable ? (v) => _save(section, f, v) : null),
+          ]),
           onTap: editable ? () => _save(section, f, !f.boolValue) : null,
         );
       case 'choice':
         final options = f.options ?? const <String>[];
         return ListTile(
           title: Text(f.label),
+          subtitle: sub([f.help]),
           trailing: busy
               ? spinner
               : DropdownButton<String>(
@@ -207,10 +227,11 @@ class _SectionTabsState extends State<SectionTabs> {
       default:
         return ListTile(
           title: Text(f.label),
-          subtitle: _rangeText(f) != null ? Text(_rangeText(f)!, style: TextStyle(fontSize: 12, color: muted)) : null,
+          subtitle: sub([f.help, _rangeText(f)]),
           trailing: busy
               ? spinner
               : Row(mainAxisSize: MainAxisSize.min, children: [
+                  if (chart != null) chart,
                   Text(f.displayValue, style: TextStyle(color: muted)),
                   if (editable) ...[const SizedBox(width: 4), Icon(Icons.chevron_right, size: 20, color: muted)],
                 ]),
@@ -218,6 +239,10 @@ class _SectionTabsState extends State<SectionTabs> {
         );
     }
   }
+
+  /// Editable here: "both" and "server" fields, with rights. Talking to the
+  /// device directly, "server" fields cannot be saved (it does not hold them).
+  bool _canChange(SectionField f) => f.editable && widget.canEdit && (f.onDevice || !widget.source.isLocal);
 
   String? _rangeText(SectionField f) {
     if (f.type == 'duration' || f.type == 'time') return null;
@@ -267,7 +292,7 @@ class _SectionTabsState extends State<SectionTabs> {
     final muted = Theme.of(context).colorScheme.onSurfaceVariant;
     final s = f.scheduleValue;
     final busy = _busy.contains('${section.key}.${f.key}');
-    final editable = f.editable && widget.canEdit && !busy;
+    final editable = _canChange(f) && !busy;
     return Opacity(
       opacity: s.en ? 1 : 0.55,
       child: ListTile(
@@ -283,7 +308,7 @@ class _SectionTabsState extends State<SectionTabs> {
         ]),
         subtitle: Padding(
           padding: const EdgeInsets.only(top: 2),
-          child: Text(scheduleActionText(s)),
+          child: Text(f.help == null ? scheduleActionText(s) : '${scheduleActionText(s)}\n${f.help}'),
         ),
         trailing: busy
             ? const Padding(padding: EdgeInsets.all(12), child: Spinner())

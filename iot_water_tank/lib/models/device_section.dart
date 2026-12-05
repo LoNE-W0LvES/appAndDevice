@@ -9,12 +9,17 @@ class SectionField {
   final String key;
   final String label;
   final String type; // number | boolean | text | choice | time | duration | schedule
-  final String access; // "device" = read-only, "both" = editable
+  /// "device": set by the device, read-only here. "both": device and app.
+  /// "server": kept on the server only (not on the device), editable here.
+  final String access;
   final String? unit;
   final num? min;
   final num? max;
   final List<String>? options;
   final dynamic defaultValue;
+  final int? decimals; // number fields: digits after the point (0-6)
+  final String? help; // short help text shown under the name
+  final bool? history; // server keeps past values; null = its default
   final dynamic value;
   final DateTime? lastModified;
 
@@ -28,12 +33,21 @@ class SectionField {
     this.max,
     this.options,
     this.defaultValue,
+    this.decimals,
+    this.help,
+    this.history,
     this.value,
     this.lastModified,
   });
 
-  bool get editable => access == 'both';
+  bool get editable => access != 'device';
   bool get readOnly => !editable;
+
+  /// The device holds this field (not a "server" one)
+  bool get onDevice => access != 'server';
+
+  /// Past values can be charted (default: on for "device" fields)
+  bool get keepsHistory => history ?? access == 'device';
 
   factory SectionField.fromJson(Map<String, dynamic> json) {
     final key = '${json['key']}';
@@ -48,6 +62,9 @@ class SectionField {
       max: json['max'] is num ? json['max'] as num : null,
       options: json['options'] is List ? (json['options'] as List).map((e) => '$e').toList() : null,
       defaultValue: json['default'],
+      decimals: json['decimals'] is num ? (json['decimals'] as num).toInt().clamp(0, 6) : null,
+      help: _str(json['help']),
+      history: json['history'] is bool ? json['history'] as bool : null,
       value: json['value'],
       lastModified: parseStamp(json['lastModified']),
     );
@@ -63,6 +80,9 @@ class SectionField {
         if (max != null) 'max': max,
         if (options != null) 'options': options,
         if (defaultValue != null) 'default': defaultValue,
+        if (decimals != null) 'decimals': decimals,
+        if (help != null) 'help': help,
+        if (history != null) 'history': history,
         'value': value,
         'lastModified': lastModified?.millisecondsSinceEpoch,
       };
@@ -77,6 +97,9 @@ class SectionField {
         max: max,
         options: options,
         defaultValue: defaultValue,
+        decimals: decimals,
+        help: help,
+        history: history,
         value: newValue,
         lastModified: stamp ?? lastModified,
       );
@@ -101,7 +124,7 @@ class SectionField {
       case 'number':
         final n = value is num ? value as num : num.tryParse('$value');
         if (n == null) return '$value';
-        final text = n == n.roundToDouble() ? n.toInt().toString() : n.toStringAsFixed(1);
+        final text = formatNumber(n, decimals);
         return unit != null && unit!.isNotEmpty ? '$text $unit' : text;
       default:
         final text = '$value';
@@ -361,4 +384,12 @@ DateTime? parseStamp(dynamic v) {
   if (v is num && v > 0) return DateTime.fromMillisecondsSinceEpoch(v.toInt());
   if (v is String) return DateTime.tryParse(v);
   return null;
+}
+
+/// Number as shown: [decimals] fixed digits when given; otherwise whole
+/// numbers as they are, others with up to 2 decimals ("2.5", "3.14")
+String formatNumber(num n, [int? decimals]) {
+  if (decimals != null) return n.toStringAsFixed(decimals);
+  if (n == n.roundToDouble()) return n.toInt().toString();
+  return n.toStringAsFixed(2).replaceFirst(RegExp(r'0+$'), '');
 }

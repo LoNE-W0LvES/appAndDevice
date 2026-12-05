@@ -8,12 +8,17 @@ import 'providers/wifi_setup_provider.dart';
 import 'providers/timestamp_provider.dart';
 import 'providers/mdns_provider.dart';
 import 'screens/login_screen.dart';
-import 'screens/device_list_screen.dart';
+import 'screens/home_shell.dart';
 import 'config/app_config.dart';
+import 'config/build_config.dart';
+import 'widgets/update_gate.dart';
 import 'theme/app_themes.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // This app build's name, server, colours and menu (before anything reads them)
+  await BuildConfig.load();
+  runApp(const SplashApp());
 
   // Initialize providers
   final authProvider = AuthProvider();
@@ -67,6 +72,7 @@ class MyApp extends StatelessWidget {
           theme: AppThemes.lightTheme,
           darkTheme: AppThemes.darkTheme,
           themeMode: _getThemeMode(themeProvider.themeMode),
+          builder: (context, child) => UpdateGate(child: child!),
           home: const AuthWrapper(),
         );
       },
@@ -111,8 +117,35 @@ class _AuthWrapperState extends State<AuthWrapper> {
           });
         }
         _wasHome = home;
-        return home ? const DeviceListScreen() : const LoginScreen();
+        return home ? const HomeShell() : const LoginScreen();
       },
+    );
+  }
+}
+
+/// Shown while the app starts: the build's splash image (if any), centred
+/// on the theme background
+class SplashApp extends StatelessWidget {
+  const SplashApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: AppThemes.lightTheme,
+      darkTheme: AppThemes.darkTheme,
+      themeMode: BuildConfig.current.themeMode,
+      home: Scaffold(
+        body: Center(
+          child: Image.asset(
+            BuildConfig.splashPath,
+            width: 192,
+            height: 192,
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+          ),
+        ),
+      ),
     );
   }
 }

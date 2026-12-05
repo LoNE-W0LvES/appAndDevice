@@ -32,6 +32,7 @@ dependencies:
   intl: ^0.19.0
   equatable: ^2.0.5
   nsd: ^4.0.3
+  url_launcher: ^6.3.0 # menu links, update download
 
 dev_dependencies:
   flutter_test:
@@ -40,6 +41,10 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+  # Per-app build config (website "Mobile app" tab): config.json, logo.png, splash.png
+  assets:
+    - assets/iot_app/
 
   # Uncomment to add assets
   # assets:

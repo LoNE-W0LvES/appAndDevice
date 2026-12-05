@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
@@ -5,7 +7,22 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Per-app build (website "Mobile app" tab). Both files are optional:
+// without them this builds today's app, debug-signed.
+//   android/iot_app.properties: applicationId, appLabel, versionName, versionCode
+//   android/key.properties: storeFile, storePassword, keyAlias, keyPassword
+fun loadProps(name: String): Properties {
+    val props = Properties()
+    val file = rootProject.file(name)
+    if (file.exists()) file.inputStream().use { props.load(it) }
+    return props
+}
+val iotApp = loadProps("iot_app.properties")
+val keyProps = loadProps("key.properties")
+val hasReleaseKey = keyProps.getProperty("storeFile") != null
+
 android {
+    // Kotlin package of MainActivity: stays fixed for every app build
     namespace = "com.example.iot_water_tank"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
@@ -20,21 +37,29 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.example.iot_water_tank"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
+        applicationId = iotApp.getProperty("applicationId") ?: "com.example.iot_water_tank"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
-        versionCode = flutter.versionCode
-        versionName = flutter.versionName
+        versionCode = iotApp.getProperty("versionCode")?.trim()?.toIntOrNull() ?: flutter.versionCode
+        versionName = iotApp.getProperty("versionName") ?: flutter.versionName
+        manifestPlaceholders["appLabel"] = iotApp.getProperty("appLabel") ?: "IoT Hub"
+    }
+
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = file(keyProps.getProperty("storeFile"))
+                storePassword = keyProps.getProperty("storePassword")
+                keyAlias = keyProps.getProperty("keyAlias")
+                keyPassword = keyProps.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Without android/key.properties: debug keys, so release builds still work
+            signingConfig = signingConfigs.getByName(if (hasReleaseKey) "release" else "debug")
         }
     }
 }

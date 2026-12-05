@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../config/app_config.dart';
+import '../config/build_config.dart';
 import '../providers/auth_provider.dart';
 import '../providers/device_provider.dart';
 import '../providers/theme_provider.dart' as app_theme;
@@ -9,11 +10,13 @@ import 'qr_scan_screen.dart';
 
 /// App-wide settings: theme, scanned QR devices, sign out / leave offline mode.
 class AppSettingsScreen extends StatelessWidget {
-  final bool offlineMode;
+  /// Null: read it from the sign-in state (when shown as a home tab)
+  final bool? offlineModeOverride;
 
-  const AppSettingsScreen({super.key, required this.offlineMode});
+  const AppSettingsScreen({super.key, bool? offlineMode}) : offlineModeOverride = offlineMode;
 
   Future<void> _signOut(BuildContext context) async {
+    final offlineMode = offlineModeOverride ?? context.read<AuthProvider>().offlineMode;
     final ok = await confirm(
       context,
       title: offlineMode ? 'Leave offline mode?' : 'Sign out?',
@@ -36,6 +39,7 @@ class AppSettingsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<app_theme.ThemeProvider>();
+    final offlineMode = offlineModeOverride ?? context.watch<AuthProvider>().offlineMode;
 
     return Scaffold(
       appBar: AppBar(title: const Text('Settings')),
@@ -56,6 +60,7 @@ class AppSettingsScreen extends StatelessWidget {
               onSelectionChanged: (s) => theme.setThemeMode(s.first),
             ),
           ),
+          if (BuildConfig.current.qrSignIn)
           Group(
             title: 'Devices without an account',
             children: [

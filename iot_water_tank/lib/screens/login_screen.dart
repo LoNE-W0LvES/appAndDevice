@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../config/app_config.dart';
+import '../config/build_config.dart';
 import '../providers/auth_provider.dart';
 import '../widgets/ui.dart';
 import 'qr_scan_screen.dart';
 import 'signup_screen.dart';
 
 /// Sign in (with 2FA when the account has it), or continue without an
-/// account: scan a device QR code, or use offline mode.
+/// account: scan a device QR code, or use offline mode. Which of these show
+/// depends on the app build (signIn.account / qr / signUp).
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -135,9 +137,54 @@ class _LoginScreenState extends State<LoginScreen> {
     if (mounted) _goHome();
   }
 
+  void _scan() => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const QrScanScreen()));
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final config = BuildConfig.current;
+    final version = Text(
+      'Version ${AppConfig.appVersion}',
+      textAlign: TextAlign.center,
+      style: Theme.of(context).textTheme.bodySmall,
+    );
+
+    // QR only: no account sign-in in this app
+    if (!config.accountSignIn) {
+      return Scaffold(
+        body: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 400),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const AppMark(),
+                    const SizedBox(height: 24),
+                    Text(
+                      AppConfig.appName,
+                      style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 4),
+                    Text('Scan the QR code on your device to open it.', style: TextStyle(color: scheme.onSurfaceVariant)),
+                    const SizedBox(height: 28),
+                    FilledButton.icon(
+                      onPressed: _scan,
+                      icon: const Icon(Icons.qr_code_scanner, size: 18),
+                      label: const Text('Scan QR'),
+                    ),
+                    const SizedBox(height: 24),
+                    version,
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       body: SafeArea(
@@ -203,11 +250,12 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    TextButton(
-                      onPressed: () =>
-                          Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SignupScreen())),
-                      child: const Text('Create an account'),
-                    ),
+                    if (config.signUp)
+                      TextButton(
+                        onPressed: () =>
+                            Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SignupScreen())),
+                        child: const Text('Create an account'),
+                      ),
                     const SizedBox(height: 20),
                     Row(
                       children: [
@@ -222,15 +270,16 @@ class _LoginScreenState extends State<LoginScreen> {
                     const SizedBox(height: 20),
                     Row(
                       children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: () =>
-                                Navigator.of(context).push(MaterialPageRoute(builder: (_) => const QrScanScreen())),
-                            icon: const Icon(Icons.qr_code_scanner, size: 18),
-                            label: const Text('Scan QR'),
+                        if (config.qrSignIn) ...[
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: _scan,
+                              icon: const Icon(Icons.qr_code_scanner, size: 18),
+                              label: const Text('Scan QR'),
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 12),
+                          const SizedBox(width: 12),
+                        ],
                         Expanded(
                           child: OutlinedButton.icon(
                             onPressed: _useOffline,
@@ -241,11 +290,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       ],
                     ),
                     const SizedBox(height: 24),
-                    Text(
-                      'Version ${AppConfig.appVersion}',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
+                    version,
                   ],
                 ),
               ),
@@ -257,16 +302,15 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 }
 
-/// App logo mark: water drop in a rounded square
+/// App logo: the build's logo image, else a water drop in a rounded square
 class AppMark extends StatelessWidget {
   const AppMark({super.key});
 
   @override
   Widget build(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Container(
+    final logo = BuildConfig.current.logo;
+    final mark = Container(
         width: 48,
         height: 48,
         decoration: BoxDecoration(
@@ -274,7 +318,15 @@ class AppMark extends StatelessWidget {
           borderRadius: BorderRadius.circular(14),
         ),
         child: Icon(Icons.water_drop_outlined, color: primary, size: 26),
-      ),
+    );
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: logo == null
+          ? mark
+          : ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Image.asset(logo, width: 56, height: 56, fit: BoxFit.contain, errorBuilder: (_, __, ___) => mark),
+            ),
     );
   }
 }

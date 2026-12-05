@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../config/build_config.dart';
 
 /// Theme modes available in the app
 enum ThemeMode { light, dark, system }
@@ -8,7 +9,14 @@ enum ThemeMode { light, dark, system }
 class ThemeProvider extends ChangeNotifier {
   static const String _themeKey = 'app_theme_mode';
 
-  ThemeMode _themeMode = ThemeMode.dark; // Default to dark
+  // Until the user picks one: the app build's default
+  ThemeMode _themeMode = _fromBuild();
+
+  static ThemeMode _fromBuild() => switch (BuildConfig.current.themeMode.name) {
+        'light' => ThemeMode.light,
+        'dark' => ThemeMode.dark,
+        _ => ThemeMode.system,
+      };
   Brightness _systemBrightness = Brightness.light;
 
   ThemeMode get themeMode => _themeMode;
@@ -37,7 +45,7 @@ class ThemeProvider extends ChangeNotifier {
     if (savedTheme != null) {
       _themeMode = ThemeMode.values.firstWhere(
         (e) => e.toString() == savedTheme,
-        orElse: () => ThemeMode.dark,
+        orElse: _fromBuild,
       );
       notifyListeners();
     }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../config/build_config.dart';
 import 'package:flutter/foundation.dart';
 import '../models/device.dart';
 import '../services/device_service.dart';
@@ -91,7 +92,11 @@ class DeviceProvider with ChangeNotifier {
                 ))
             .toList();
       } else {
-        _devices = await _deviceService.getDevices(assignedOnly: assignedOnly);
+        // An app built for one project lists only that project's devices
+        _devices = await _deviceService.getDevices(
+          assignedOnly: assignedOnly,
+          projectId: BuildConfig.current.projectId,
+        );
       }
       _registerForLocalAccess(_devices);
       if (!silent) _setLoading(false);
