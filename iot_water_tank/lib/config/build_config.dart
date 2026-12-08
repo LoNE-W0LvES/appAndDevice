@@ -36,6 +36,7 @@ class BuildConfig {
 
   final List<MenuItemConfig> menu;
   final String? homeId; // menu item shown first (default: first shown)
+  final List<DeviceWidgetConfig> deviceWidgets; // top of the device page
 
   final int deviceSec;
   final int listSec;
@@ -60,6 +61,7 @@ class BuildConfig {
     this.logo,
     this.menu = const [MenuItemConfig(id: 'devices', type: 'devices', label: 'Devices', icon: 'devices')],
     this.homeId,
+    this.deviceWidgets = const [],
     this.deviceSec = 4,
     this.listSec = 60,
     this.qrSec = 5,
@@ -128,6 +130,9 @@ class BuildConfig {
       logo: str(theme['logo']),
       menu: menu.isEmpty ? d.menu : menu,
       homeId: str(home['homeId']),
+      deviceWidgets: home['deviceWidgets'] is List
+          ? (home['deviceWidgets'] as List).map(DeviceWidgetConfig.fromJson).whereType<DeviceWidgetConfig>().toList()
+          : const [],
       deviceSec: pos(polling['deviceSec'], d.deviceSec, max: 600),
       listSec: pos(polling['listSec'], d.listSec, max: 3600),
       qrSec: pos(polling['qrSec'], d.qrSec, max: 600),
@@ -156,6 +161,56 @@ class BuildConfig {
     if (v is! String) return null;
     final m = RegExp(r'^#([0-9a-fA-F]{6})$').firstMatch(v.trim());
     return m == null ? null : Color(0xFF000000 | int.parse(m.group(1)!, radix: 16));
+  }
+}
+
+/// A widget drawn above a device's section tabs (home.deviceWidgets).
+/// Only "roundtank" so far. Fields are "section.field" references.
+class DeviceWidgetConfig {
+  final String type;
+  final String level;
+  final String? switchField;
+  final String? lower;
+  final String? upper;
+  final num? lowerValue;
+  final num? upperValue;
+  final Color? onColor;
+  final Color? lowColor;
+  final Color? highColor;
+
+  const DeviceWidgetConfig({
+    required this.type,
+    required this.level,
+    this.switchField,
+    this.lower,
+    this.upper,
+    this.lowerValue,
+    this.upperValue,
+    this.onColor,
+    this.lowColor,
+    this.highColor,
+  });
+
+  static const supportedTypes = {'roundtank'};
+
+  /// Null for unknown types or a missing level field
+  static DeviceWidgetConfig? fromJson(dynamic json) {
+    if (json is! Map || !supportedTypes.contains(json['type'])) return null;
+    String? ref(dynamic v) => v is String && v.trim().isNotEmpty ? v.trim() : null;
+    final level = ref(json['level']);
+    if (level == null) return null;
+    return DeviceWidgetConfig(
+      type: json['type'] as String,
+      level: level,
+      switchField: ref(json['switch']),
+      lower: ref(json['lower']),
+      upper: ref(json['upper']),
+      lowerValue: json['lowerValue'] is num ? json['lowerValue'] as num : null,
+      upperValue: json['upperValue'] is num ? json['upperValue'] as num : null,
+      onColor: BuildConfig.parseColor(json['onColor']),
+      lowColor: BuildConfig.parseColor(json['lowColor']),
+      highColor: BuildConfig.parseColor(json['highColor']),
+    );
   }
 }
 

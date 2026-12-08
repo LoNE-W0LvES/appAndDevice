@@ -293,6 +293,20 @@ class SectionSet {
     return null;
   }
 
+  /// "section.field" -> (section key, field); a bare key finds the first
+  /// field with it. Null when not found.
+  (String, SectionField)? resolve(String ref) {
+    final dot = ref.indexOf('.');
+    for (final s in sections) {
+      if (dot > 0 && s.key != ref.substring(0, dot)) continue;
+      final key = dot > 0 ? ref.substring(dot + 1) : ref;
+      for (final f in s.fields) {
+        if (f.key == key) return (s.key, f);
+      }
+    }
+    return null;
+  }
+
   /// True when [hash] (from the device) is none of the hashes we know
   bool schemaDiffers(String? hash) {
     if (hash == null || hash.isEmpty) return false;

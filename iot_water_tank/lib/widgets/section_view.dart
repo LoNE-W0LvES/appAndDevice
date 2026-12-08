@@ -1,11 +1,13 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart' show DateFormat;
+import '../config/build_config.dart';
 import '../models/device_section.dart';
 import '../services/section_source.dart';
 import '../theme/app_themes.dart';
 import '../utils/api_exception.dart';
 import '../utils/time_format.dart';
+import 'round_tank.dart';
 import 'ui.dart';
 
 /// A device drawn from its project's sections: one tab per section, in order.
@@ -24,6 +26,9 @@ class SectionTabs extends StatefulWidget {
   /// Device mode only: ask the device to take the phone's clock
   final Future<void> Function()? onSendClock;
 
+  /// Drawn above the tabs (default: the app build's home.deviceWidgets)
+  final List<DeviceWidgetConfig>? deviceWidgets;
+
   const SectionTabs({
     super.key,
     required this.set,
@@ -33,6 +38,7 @@ class SectionTabs extends StatefulWidget {
     required this.onChanged,
     this.header = const [],
     this.onSendClock,
+    this.deviceWidgets,
   });
 
   @override
@@ -41,6 +47,7 @@ class SectionTabs extends StatefulWidget {
 
 class _SectionTabsState extends State<SectionTabs> {
   final Set<String> _busy = {};
+  final Map<String, bool> _switching = {}; // "section.field" -> value being sent
   bool _sendingClock = false;
 
   SectionSet get _set => widget.set;
@@ -73,11 +80,121 @@ class _SectionTabsState extends State<SectionTabs> {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Device widgets (round tank)
+  // ---------------------------------------------------------------------------
+
+  /// Switch the bound pump field: shown at once, reverted on failure
+  Future<void> _togglePump(String section, SectionField f) async {
+    final id = '$section.${f.key}';
+    if (_busy.contains(id)) return;
+    final next = !f.boolValue;
+    setState(() {
+      _switching[id] = next;
+      _busy.add(id);
+    });
+    try {
+      final stored = await widget.source.save(section, {f.key: next});
+      if (!mounted) return;
+      widget.onChanged(_set.withValues(section, stored, stamp: DateTime.now()));
+    } catch (_) {
+      if (mounted) toast(context, "Couldn't switch the pump. Try again.", error: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _switching.remove(id);
+          _busy.remove(id);
+        });
+      }
+    }
+  }
+
+  num? _num(dynamic v) => v is num ? v : (v is String ? num.tryParse(v) : null);
+
+  List<Widget> _deviceWidgets(BuildContext context) {
+    final out = <Widget>[];
+    final width = MediaQuery.of(context).size.width;
+    for (final w in widget.deviceWidgets ?? BuildConfig.current.deviceWidgets) {
+      final levelRef = _set.resolve(w.level);
+      if (levelRef == null || levelRef.$2.type != 'number') continue; // unknown field: skip
+      final level = levelRef.$2;
+      final min = level.min ?? 0;
+      final max = level.max != null && level.max! > min ? level.max! : (min < 100 ? 100 : min + 100);
+      num limit(String? ref, num? fixed, double share) {
+        final f = ref == null ? null : _set.resolve(ref)?.$2;
+        return _num(f?.value) ?? fixed ?? min + (max - min) * share;
+      }
+
+      var sw = w.switchField == null ? null : _set.resolve(w.switchField!);
+      if (sw != null && sw.$2.type != 'boolean') sw = null;
+      final id = sw == null ? null : '${sw.$1}.${sw.$2.key}';
+      final canSwitch = sw != null && _canChange(sw.$2);
+      String? note;
+      if (sw != null && !canSwitch) {
+        note = !widget.canEdit
+            ? 'View only'
+            : sw.$2.readOnly
+                ? 'The pump is set by the device'
+                : 'Change it online';
+      }
+
+      out.add(Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Center(
+          child: RoundTank(
+            level: _num(level.value),
+            valueText: level.displayValue,
+            unit: level.unit,
+            min: min,
+            max: max,
+            lower: limit(w.lower, w.lowerValue, 0.2),
+            upper: limit(w.upper, w.upperValue, 0.8),
+            pumpOn: sw == null ? null : (_switching[id] ?? sw.$2.boolValue),
+            busy: id != null && _busy.contains(id),
+            label: level.label,
+            onTap: canSwitch ? () => _togglePump(sw!.$1, sw.$2) : null,
+            note: note,
+            onColor: w.onColor,
+            lowColor: w.lowColor ?? RoundTank.defaultLow,
+            highColor: w.highColor ?? RoundTank.defaultHigh,
+            size: math.min(240, width - 64),
+          ),
+        ),
+      ));
+    }
+    return out;
+  }
+
   @override
   Widget build(BuildContext context) {
     final sections = _set.sections;
     if (sections.length == 1) {
       return _tab(context, sections.single, withHeader: true);
+    }
+    final tanks = _deviceWidgets(context);
+    if (tanks.isNotEmpty) {
+      // Status, tanks and tab bar scroll away together with the tab content
+      return DefaultTabController(
+        length: sections.length,
+        child: NestedScrollView(
+          headerSliverBuilder: (context, _) => [
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [...widget.header, ...tanks]),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: TabBar(
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                tabs: [for (final s in sections) Tab(text: s.label)],
+              ),
+            ),
+          ],
+          body: TabBarView(children: [for (final s in sections) _tab(context, s)]),
+        ),
+      );
     }
     return DefaultTabController(
       length: sections.length,
@@ -110,7 +227,7 @@ class _SectionTabsState extends State<SectionTabs> {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
         children: [
-          if (withHeader) ...widget.header,
+          if (withHeader) ...[...widget.header, ..._deviceWidgets(context)],
           ..._notices(),
           if (others.isNotEmpty) Group(children: [for (final f in others) _fieldTile(context, section, f)]),
           if (schedules.isNotEmpty)
